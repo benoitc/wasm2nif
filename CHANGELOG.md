@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.0
+
+- **Cross-platform cooperative stackful fibers and Erlang host callbacks.**
+  Added optional `priv/c_src/wasm2nif_fiber.h` (`fibers => true` and
+  `erlang_imports => none | all | [{ModBin, NameBin}]`), exporting
+  `start_fiber/3,4`, `resume_fiber/3,4`, and `drop_fiber/2` on generated
+  modules. Uses callee-saved register switching on `aarch64` (macOS, Linux,
+  FreeBSD) and `x86_64` (Linux, macOS, FreeBSD) with a POSIX `ucontext`
+  fallback, demand-paged `mmap` stacks with `PROT_NONE` guard pages, per-fiber
+  `jmp_buf` trap frames, and AddressSanitizer fiber-switch hooks. Supports
+  hybrid C `host_imports` alongside Erlang `imports` handlers and enforces
+  `max_fibers` and `fiber_stack_bytes` limits.
+- **Imported linear memories and module metadata exports.** Accepted non-shared
+  32-bit imported memories (such as `env.memory`) with runtime `memory_pages`
+  sizing in `new/1` and `restore/2`. Generated modules now export `sha256/0`,
+  `imports/0`, and `custom_sections/0` (populated via `keep_custom_sections`).
+- **Faster parallel C code generation for large modules.** Replaced byte-by-byte
+  data formatting with a 256-entry hex lookup tuple, parallelized `.c` shard
+  emission across `jobs` workers, and scaled `shards => auto` up to 32 shards.
+- **FreeBSD and NetBSD WASI symlink compatibility.** Normalized `EMLINK`
+  (FreeBSD/DragonFly) and `EFTYPE` (NetBSD) from `openat(..., O_NOFOLLOW)` to
+  `W2N_WASI_ELOOP` in `priv/c_src/wasm2nif_wasi.h`.
+- **Rebar3 cache keys, tests, CI, and docs.** Included `fibers`,
+  `erlang_imports`, `keep_custom_sections`, and `wasm2nif_fiber.h` in
+  `wasm2nif_rebar` SHA-256 stamps, added `test/wasm2nif_fiber_SUITE.erl`, wired
+  it into Linux ASan + UBSan CI, and updated user and contributor docs.
+
 ## 0.2.0
 
 - **Module-level pluggable C host lifecycle hooks.** Added optional

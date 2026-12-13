@@ -118,7 +118,7 @@ Add `wasm2nif` to your `rebar.config`:
 
 ```erlang
 {plugins, [
-    {wasm2nif, "~> 0.2.0"}
+    {wasm2nif, "~> 0.3.0"}
 ]}.
 
 {wasm2nif, [
