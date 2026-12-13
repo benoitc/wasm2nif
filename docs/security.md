@@ -143,6 +143,8 @@ invariants:
 | `max_memory_pages` | `new/1`, `restore/2` | cap on each linear memory's 64 KiB pages; `memory.grow` returns `-1` past this cap |
 | `max_call_depth` | `new/1`, `restore/2` | maximum nested WebAssembly function call depth (default `1024`) |
 | `max_stack_bytes` | `new/1`, `restore/2` | C stack byte budget checked on non-leaf prologues (default `262144`, 256 KiB) |
+| `max_fibers` | `new/1`, `restore/2` | maximum concurrently live cooperative fibers per instance (default `256`, when `fibers` is enabled) |
+| `fiber_stack_bytes` | `new/1`, `restore/2` | per-fiber demand-paged stack size with a `PROT_NONE` guard page and redzone trap check (default 1 MiB, clamped to 64 KiB..16 MiB) |
 | `dirs` | `new/1`, `restore/2` | explicit host directories and `read` / `read_write` modes reachable from WASI Preview 1 |
 
 When `memory.grow` exceeds `max_memory_pages`, it returns `-1` as the
@@ -170,10 +172,12 @@ guest allocators then abort with `unreachable`.
    simultaneous guest calls will occupy `N` dirty CPU threads (the pool size
    defaults to the number of logical cores, `+SDcpu`). Bound guest concurrency
    with a pool and always set `fuel` and/or `timeout`.
-4. **Linear memory lives outside BEAM process heaps.** `process_flag(max_heap_size, ...)`
-   does not see linear memory, tables or captured WASI `stdout`/`stderr`
-   buffers allocated in C. Set `max_memory_pages`, discard or bound stdio,
-   bound the number of live instances and call `destroy/1` promptly when done.
+4. **Linear memory and fiber stacks live outside BEAM process heaps.**
+   `process_flag(max_heap_size, ...)` does not see linear memory, tables,
+   fiber `mmap` stacks, or captured WASI `stdout`/`stderr` buffers allocated in
+   C. Set `max_memory_pages`, `max_fibers`, and `fiber_stack_bytes`, discard or
+   bound stdio, bound the number of live instances, drop parked fibers promptly,
+   and call `destroy/1` when done.
 5. **A blocking host or WASI call uses no fuel.** `fuel` and `timeout` are
    sampled at WebAssembly checkpoints. A blocking C host import or slow host
    filesystem I/O is not interrupted until control returns to the generated

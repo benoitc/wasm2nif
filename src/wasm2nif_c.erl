@@ -32,6 +32,8 @@ locals so `cc -O2` performs full register allocation and inlining.
     func_types     :: tuple(),           % typeidx per funcidx (imports ++ defs)
     n_imp_funcs    :: non_neg_integer(),
     imp_funcs      :: [{non_neg_integer(), binary(), binary(), typeidx()}],
+    n_imp_mems     :: non_neg_integer(),
+    imp_mems       :: [{binary(), binary(), #memtype{}}],
     global_types   :: tuple(),           % #globaltype{} per globalidx
     mems           :: [#memtype{}],
     tables         :: [#tabletype{}],
@@ -41,6 +43,8 @@ locals so `cc -O2` performs full register allocation and inlining.
     start          :: undefined | funcidx(),
     uses_simd      :: boolean(),
     uses_wasi      :: boolean(),
+    uses_fibers    :: boolean(),
+    erlang_imp_set :: #{non_neg_integer() => true},
     has_cross_tail :: boolean(),
     host_headers   :: [string()],
     host_imports   :: map(),
@@ -48,6 +52,8 @@ locals so `cc -O2` performs full register allocation and inlining.
     host_on_load   :: undefined | string(),
     host_unload    :: undefined | string(),
     host_ctl       :: undefined | string(),
+    keep_customs   :: [{binary(), binary()}],
+    jobs           :: pos_integer(),
     shards         :: pos_integer(),
     linkage        :: string()           % "static " when 1 shard, "" when >1
 }).
@@ -95,7 +101,9 @@ generate(#module{} = Mod, ModNameAtom, Opts) ->
         throw:{wasm2nif_unsupported, Reason} ->
             {error, {unsupported, Reason}};
         throw:{wasm2nif_invalid_c_ident, Key, Bad} ->
-            {error, {invalid_c_ident, Key, Bad}}
+            {error, {invalid_c_ident, Key, Bad}};
+        throw:{wasm2nif_invalid_opt, Key, Bad} ->
+            {error, {invalid_option, Key, Bad}}
     end.
 
 do_generate(Mod, ModNameAtom, Opts) ->
@@ -109,23 +117,24 @@ do_generate(Mod, ModNameAtom, Opts) ->
     HostUnload = validate_opt_c_ident(host_unload, maps:get(host_unload, Opts, undefined)),
     HostCtl = validate_opt_c_ident(host_ctl, maps:get(host_ctl, Opts, undefined)),
     validate_host_import_idents(HostImports),
+    FibersOpt = parse_bool_opt(fibers, maps:get(fibers, Opts, false)),
+    ErlangImpsOpt = parse_erlang_imports_opt(maps:get(erlang_imports, Opts, none)),
+    KeepCustomNames = parse_keep_customs_opt(maps:get(keep_custom_sections, Opts, [])),
+    Jobs = max(1, maps:get(jobs, Opts, erlang:system_info(schedulers_online))),
 
     %% Extract function bodies once (avoiding repeated decoding).
     FuncBodies = [wasm_validate:body(F) || F <- Mod#module.funcs],
     {UsesSimd, HasCrossTail} = scan_module_features(Mod, FuncBodies),
 
-    %% Inspect imports.
+    %% Inspect imports (functions and imported linear memories).
     ImpFuncs = collect_imported_funcs(Mod#module.imports),
+    ImpMems = collect_imported_mems(Mod#module.imports),
+    AllMems = [MT || {_, _, MT} <- ImpMems] ++ Mod#module.mems,
+
     UsesWasiOpt = maps:get(wasi, Opts, auto),
-    HasWasiImports = lists:any(
-        fun({_, M, _, _}) -> M =:= <<"wasi_snapshot_preview1">> end,
-        ImpFuncs),
-    UsesWasi = case UsesWasiOpt of
-                   true -> true;
-                   false -> false;
-                   auto -> HasWasiImports
-               end,
-    validate_imports(ImpFuncs, UsesWasi, HostImports),
+    UsesWasi = resolve_uses_wasi(UsesWasiOpt, ImpFuncs, HostImports, ErlangImpsOpt),
+    ErlangImpSet = resolve_erlang_imports(ImpFuncs, UsesWasi, HostImports, ErlangImpsOpt),
+    UsesFibers = FibersOpt orelse (map_size(ErlangImpSet) > 0),
 
     %% Build canonical function type table.
     Types = list_to_tuple([functype_of(S) || S <- Mod#module.types]),
@@ -133,6 +142,16 @@ do_generate(Mod, ModNameAtom, Opts) ->
     FuncTypeList = [T || {_, _, _, T} <- ImpFuncs] ++
                    [F#func.type || F <- Mod#module.funcs],
     GlobalTypeList = [G#global.type || G <- Mod#module.globals],
+
+    %% Validate fiber value count limits on exports and Erlang imports.
+    case UsesFibers of
+        true -> validate_fiber_arities(ImpFuncs, ErlangImpSet, Mod#module.exports,
+                                       list_to_tuple(FuncTypeList), Types);
+        false -> ok
+    end,
+
+    KeepCustoms = [{Name, Data} || {Name, Data} <- Mod#module.customs,
+                                   lists:member(Name, KeepCustomNames)],
 
     NFuncs = length(Mod#module.funcs),
     Shards = resolve_shards(maps:get(shards, Opts, auto), NFuncs),
@@ -148,8 +167,10 @@ do_generate(Mod, ModNameAtom, Opts) ->
         func_types = list_to_tuple(FuncTypeList),
         n_imp_funcs = length(ImpFuncs),
         imp_funcs = ImpFuncs,
+        n_imp_mems = length(ImpMems),
+        imp_mems = ImpMems,
         global_types = list_to_tuple(GlobalTypeList),
-        mems = Mod#module.mems,
+        mems = AllMems,
         tables = Mod#module.tables,
         datas = Mod#module.datas,
         elems = Mod#module.elems,
@@ -157,6 +178,8 @@ do_generate(Mod, ModNameAtom, Opts) ->
         start = Mod#module.start,
         uses_simd = UsesSimd,
         uses_wasi = UsesWasi,
+        uses_fibers = UsesFibers,
+        erlang_imp_set = ErlangImpSet,
         has_cross_tail = HasCrossTail,
         host_headers = HostHeaders,
         host_imports = HostImports,
@@ -164,6 +187,8 @@ do_generate(Mod, ModNameAtom, Opts) ->
         host_on_load = HostOnLoad,
         host_unload = HostUnload,
         host_ctl = HostCtl,
+        keep_customs = KeepCustoms,
+        jobs = Jobs,
         shards = Shards,
         linkage = Linkage
     },
@@ -180,6 +205,7 @@ do_generate(Mod, ModNameAtom, Opts) ->
            exports => ExportMeta,
            uses_simd => UsesSimd,
            uses_wasi => UsesWasi,
+           uses_fibers => UsesFibers,
            shards => Shards}}.
 
 %%% ----------------------------------------------------- module validation ---
@@ -215,9 +241,38 @@ is_valid_c_ident([C | Rest])
 is_valid_c_ident(_) ->
     false.
 
+parse_bool_opt(_Key, true) -> true;
+parse_bool_opt(_Key, false) -> false;
+parse_bool_opt(Key, Bad) -> throw({wasm2nif_invalid_opt, Key, Bad}).
+
+parse_erlang_imports_opt(none) -> none;
+parse_erlang_imports_opt(all) -> all;
+parse_erlang_imports_opt(List) when is_list(List) ->
+    lists:foreach(
+        fun({M, N}) when is_binary(M), is_binary(N) -> ok;
+           (Bad) -> throw({wasm2nif_invalid_opt, erlang_imports, Bad})
+        end, List),
+    List;
+parse_erlang_imports_opt(Bad) ->
+    throw({wasm2nif_invalid_opt, erlang_imports, Bad}).
+
+parse_keep_customs_opt(List) when is_list(List) ->
+    lists:foreach(
+        fun(B) when is_binary(B) -> ok;
+           (Bad) -> throw({wasm2nif_invalid_opt, keep_custom_sections, Bad})
+        end, List),
+    List;
+parse_keep_customs_opt(Bad) ->
+    throw({wasm2nif_invalid_opt, keep_custom_sections, Bad}).
+
 check_supported_module(#module{imports = Imports, mems = Mems, tables = Tables}) ->
     lists:foreach(
         fun(#import{desc = {func, _}}) -> ok;
+           (#import{desc = {mem, #memtype{limits = #limits{shared = true}}}}) ->
+               throw({wasm2nif_unsupported, shared_memory});
+           (#import{desc = {mem, #memtype{limits = #limits{index_type = i64}}}}) ->
+               throw({wasm2nif_unsupported, memory64});
+           (#import{desc = {mem, #memtype{}}}) -> ok;
            (#import{module = M, name = N, desc = D}) ->
                throw({wasm2nif_unsupported,
                       {non_func_import, M, N, element(1, D)}})
@@ -248,18 +303,68 @@ collect_imported_funcs(Imports) ->
         end, {[], 0}, Imports),
     lists:reverse(Acc).
 
-validate_imports(ImpFuncs, UsesWasi, HostImports) ->
-    lists:foreach(
-        fun({_Idx, <<"wasi_snapshot_preview1">>, _Name, _T}) when UsesWasi ->
-                ok;
-           ({_Idx, Mod, Name, _T}) ->
-                case maps:is_key({Mod, Name}, HostImports) of
-                    true -> ok;
-                    false ->
+collect_imported_mems(Imports) ->
+    [{M, N, MT} || #import{module = M, name = N, desc = {mem, MT}} <- Imports].
+
+resolve_uses_wasi(true, _ImpFuncs, _HostImports, _ErlangImpsOpt) -> true;
+resolve_uses_wasi(false, _ImpFuncs, _HostImports, _ErlangImpsOpt) -> false;
+resolve_uses_wasi(auto, _ImpFuncs, _HostImports, all) -> false;
+resolve_uses_wasi(auto, ImpFuncs, HostImports, ErlangImpsOpt) ->
+    ErlList = case ErlangImpsOpt of none -> []; L -> L end,
+    lists:any(
+        fun({_, <<"wasi_snapshot_preview1">> = M, N, _}) ->
+                not maps:is_key({M, N}, HostImports) andalso
+                not lists:member({M, N}, ErlList);
+           (_) -> false
+        end, ImpFuncs).
+
+resolve_erlang_imports(ImpFuncs, UsesWasi, HostImports, ErlangImpsOpt) ->
+    ErlSet = case ErlangImpsOpt of
+                 none -> #{};
+                 all -> all;
+                 L -> maps:from_list([{K, true} || K <- L])
+             end,
+    lists:foldl(
+        fun({Idx, Mod, Name, _T}, Acc) ->
+                Key = {Mod, Name},
+                IsHost = maps:is_key(Key, HostImports),
+                IsExplicitErl = is_map(ErlSet) andalso maps:is_key(Key, ErlSet),
+                IsWasi = UsesWasi andalso Mod =:= <<"wasi_snapshot_preview1">>,
+                case {IsHost, IsExplicitErl, IsWasi, ErlSet} of
+                    {true, _, _, _} -> Acc;
+                    {false, true, _, _} -> Acc#{Idx => true};
+                    {false, false, true, _} -> Acc;
+                    {false, false, false, all} -> Acc#{Idx => true};
+                    _ ->
                         throw({wasm2nif_unsupported,
                                {unresolved_import, Mod, Name}})
                 end
-        end, ImpFuncs).
+        end, #{}, ImpFuncs).
+
+validate_fiber_arities(ImpFuncs, ErlangImpSet, Exports, FuncTypes, Types) ->
+    lists:foreach(
+        fun({Idx, M, N, TIdx}) ->
+                case maps:is_key(Idx, ErlangImpSet) of
+                    true ->
+                        #functype{params = P, results = R} = element(TIdx + 1, Types),
+                        case length(P) =< 32 andalso length(R) =< 32 of
+                            true -> ok;
+                            false -> throw({wasm2nif_unsupported, {too_many_fiber_vals, M, N}})
+                        end;
+                    false -> ok
+                end
+        end, ImpFuncs),
+    lists:foreach(
+        fun(#export{name = Name, desc = {func, FIdx}}) ->
+                TIdx = element(FIdx + 1, FuncTypes),
+                #functype{params = P, results = R} = element(TIdx + 1, Types),
+                case length(P) =< 32 andalso length(R) =< 32 of
+                    true -> ok;
+                    false -> throw({wasm2nif_unsupported, {too_many_fiber_vals, Name}})
+                end;
+           (_) -> ok
+        end, Exports),
+    ok.
 
 build_sigs(Subtypes) ->
     {RevIds, SigMap, RevSigs, _Next} = lists:foldl(
@@ -285,8 +390,8 @@ norm_type(T) -> T.
 
 resolve_shards(auto, NFuncs) when NFuncs =< 250 -> 1;
 resolve_shards(auto, NFuncs) ->
-    Max = erlang:system_info(schedulers_online),
-    min(Max, max(2, (NFuncs + 249) div 250));
+    Max = max(erlang:system_info(schedulers_online), 32),
+    min(Max, max(2, (NFuncs + 499) div 500));
 resolve_shards(K, _NFuncs) when is_integer(K), K >= 1 -> K.
 
 scan_module_features(Mod, FuncBodies) ->
@@ -347,15 +452,18 @@ is_simd_atom(A) ->
 
 %%% ----------------------------------------------------------- export meta ---
 
-build_export_meta(#mi{exports = Exports, func_types = FTs, types = Types,
-                      global_types = GTs}) ->
+build_export_meta(#mi{sha256 = Sha256, exports = Exports, func_types = FTs,
+                      types = Types, global_types = GTs, imp_funcs = ImpFuncs,
+                      imp_mems = ImpMems, erlang_imp_set = ErlImpSet,
+                      uses_fibers = UsesFibers, keep_customs = KeepCustoms}) ->
     FuncExports0 = [{Name, Idx} || #export{name = Name, desc = {func, Idx}} <- Exports],
     FuncExports = lists:map(
         fun({ExpIdx, {Name, FuncIdx}}) ->
                 TIdx = element(FuncIdx + 1, FTs),
                 #functype{params = P, results = R} = element(TIdx + 1, Types),
                 Direct = ExpIdx < ?DIRECT_NIF_MAX_EXPORTS andalso
-                         length(P) =< ?DIRECT_NIF_MAX_ARGS,
+                         length(P) =< ?DIRECT_NIF_MAX_ARGS andalso
+                         map_size(ErlImpSet) =:= 0,
                 #{export_idx => ExpIdx,
                   name => Name,
                   func_idx => FuncIdx,
@@ -368,13 +476,38 @@ build_export_meta(#mi{exports = Exports, func_types = FTs, types = Types,
                 #globaltype{valtype = VT, mut = Mut} = element(GIdx + 1, GTs),
                 #{name => Name, global_idx => GIdx, valtype => norm_type(VT), mut => Mut}
         end, [{Name, Idx} || #export{name = Name, desc = {global, Idx}} <- Exports]),
-    #{funcs => FuncExports, globals => GlobalExports}.
+    FuncImpMeta = lists:map(
+        fun({Idx, ModBin, NameBin, TIdx}) ->
+                #functype{params = P, results = R} = element(TIdx + 1, Types),
+                #{kind => func, index => Idx, module => ModBin, name => NameBin,
+                  params => norm_types(P), results => norm_types(R)}
+        end, ImpFuncs),
+    MemImpMeta = lists:map(
+        fun({Idx, {ModBin, NameBin, #memtype{limits = #limits{min = Min, max = Max}}}}) ->
+                #{kind => mem, index => Idx, module => ModBin, name => NameBin,
+                  min => Min, max => Max}
+        end, lists:enumerate(0, ImpMems)),
+    ErlangImpMeta = [{Idx, ModBin, NameBin}
+                     || {Idx, ModBin, NameBin, _} <- ImpFuncs,
+                        maps:is_key(Idx, ErlImpSet)],
+    #{sha256 => Sha256,
+      funcs => FuncExports,
+      globals => GlobalExports,
+      imports => FuncImpMeta ++ MemImpMeta,
+      n_imp_funcs => length(ImpFuncs),
+      erlang_imports => ErlangImpMeta,
+      uses_fibers => UsesFibers,
+      custom_sections => KeepCustoms}.
 
 %%% ------------------------------------------------------ file emission top ---
 
 emit_single_file(MI, Mod, FuncBodies, ExportMeta) ->
     [
         emit_common_header(MI),
+        case MI#mi.uses_fibers of
+            true -> "#include \"wasm2nif_fiber.h\"\n\n";
+            false -> ""
+        end,
         emit_data_and_elem_tables(MI),
         emit_func_decls(MI, Mod),
         case MI#mi.has_cross_tail of
@@ -408,20 +541,15 @@ emit_sharded_files(MI, Mod, FuncBodies, ExportMeta, K) ->
     IndexedFuncs = lists:zip3(lists:seq(0, length(Mod#module.funcs) - 1),
                               Mod#module.funcs, FuncBodies),
     Buckets = partition_funcs(IndexedFuncs, K),
-    ShardFiles = lists:map(
-        fun({ShardIdx, Items}) ->
-                Fname = io_lib:format("~s_s~b.c", [MI#mi.mod_name, ShardIdx]),
-                Body = [
-                    io_lib:format("#include \"~s\"\n\n", [HdrName]),
-                    [emit_one_func(MI, MI#mi.n_imp_funcs + LocalIdx, F, B)
-                     || {LocalIdx, F, B} <- Items]
-                ],
-                {lists:flatten(Fname), Body}
-        end, lists:enumerate(0, Buckets)),
+    ShardFiles = emit_shard_buckets(MI, HdrName, Buckets),
     NifFile = {
         MI#mi.mod_name ++ "_nif.c",
         [
-            io_lib:format("#include \"~s\"\n\n", [HdrName]),
+            io_lib:format("#include \"~s\"\n", [HdrName]),
+            case MI#mi.uses_fibers of
+                true -> "#include \"wasm2nif_fiber.h\"\n\n";
+                false -> "\n"
+            end,
             emit_data_and_elem_tables(MI),
             emit_fn_pointer_tables(MI),
             emit_import_wrappers(MI),
@@ -431,6 +559,91 @@ emit_sharded_files(MI, Mod, FuncBodies, ExportMeta, K) ->
         ]
     },
     [{HdrName, CommonHdr}, NifFile | ShardFiles].
+
+emit_shard_buckets(MI, HdrName, Buckets) ->
+    Tasks = lists:enumerate(0, Buckets),
+    case {MI#mi.jobs > 1, Tasks} of
+        {true, [_, _ | _]} -> emit_shards_parallel(MI, HdrName, Tasks, MI#mi.jobs);
+        _ -> [emit_one_shard(MI, HdrName, T) || T <- Tasks]
+    end.
+
+emit_one_shard(MI, HdrName, {ShardIdx, Items}) ->
+    Fname = lists:flatten(io_lib:format("~s_s~b.c", [MI#mi.mod_name, ShardIdx])),
+    Body = iolist_to_binary([
+        io_lib:format("#include \"~s\"\n\n", [HdrName]),
+        [emit_one_func(MI, MI#mi.n_imp_funcs + LocalIdx, F, B)
+         || {LocalIdx, F, B} <- Items]
+    ]),
+    {Fname, Body}.
+
+emit_shards_parallel(MI, HdrName, Tasks, Jobs) ->
+    Ref = make_ref(),
+    Parent = self(),
+    ResMap = emit_shards_loop(Tasks, #{}, #{}, Jobs, MI, HdrName, Ref, Parent),
+    [maps:get(I, ResMap) || {I, _} <- Tasks].
+
+emit_shards_loop([], Running, Acc, _Jobs, _MI, _Hdr, _Ref, _Parent)
+  when map_size(Running) =:= 0 ->
+    Acc;
+emit_shards_loop([{Idx, _} = Task | Rest], Running, Acc, Jobs, MI, Hdr, Ref, Parent)
+  when map_size(Running) < Jobs ->
+    {Pid, MRef} = spawn_monitor(fun() ->
+        try
+            Out = emit_one_shard(MI, Hdr, Task),
+            Parent ! {w2n_shard_ok, Ref, self(), Idx, Out}
+        catch
+            throw:Reason ->
+                Parent ! {w2n_shard_throw, Ref, self(), Reason}
+        end
+    end),
+    emit_shards_loop(Rest, Running#{Pid => MRef}, Acc, Jobs, MI, Hdr, Ref, Parent);
+emit_shards_loop(Pending, Running, Acc, Jobs, MI, Hdr, Ref, Parent) ->
+    receive
+        {w2n_shard_ok, Ref, Pid, Idx, Out} when is_map_key(Pid, Running) ->
+            MRef = maps:get(Pid, Running),
+            erlang:demonitor(MRef, [flush]),
+            emit_shards_loop(Pending, maps:remove(Pid, Running),
+                             Acc#{Idx => Out}, Jobs, MI, Hdr, Ref, Parent);
+        {w2n_shard_throw, Ref, Pid, Reason} when is_map_key(Pid, Running) ->
+            kill_shard_workers(Running, Ref),
+            throw(Reason);
+        {'DOWN', MRef, process, Pid, Reason} when is_map_key(Pid, Running) ->
+            case maps:get(Pid, Running) =:= MRef of
+                true when Reason =:= normal ->
+                    receive
+                        {w2n_shard_ok, Ref, Pid, Idx, Out} ->
+                            emit_shards_loop(Pending, maps:remove(Pid, Running),
+                                             Acc#{Idx => Out}, Jobs, MI, Hdr, Ref, Parent);
+                        {w2n_shard_throw, Ref, Pid, ThrowReason} ->
+                            kill_shard_workers(maps:remove(Pid, Running), Ref),
+                            throw(ThrowReason)
+                    after 0 ->
+                        kill_shard_workers(maps:remove(Pid, Running), Ref),
+                        error({shard_worker_exited, normal})
+                    end;
+                true ->
+                    kill_shard_workers(maps:remove(Pid, Running), Ref),
+                    error({shard_worker_crashed, Reason});
+                false ->
+                    emit_shards_loop(Pending, Running, Acc, Jobs, MI, Hdr, Ref, Parent)
+            end
+    end.
+
+kill_shard_workers(Running, Ref) ->
+    maps:foreach(
+        fun(Pid, MRef) ->
+                exit(Pid, kill),
+                receive {'DOWN', MRef, process, Pid, _} -> ok after 1000 -> ok end,
+                erlang:demonitor(MRef, [flush])
+        end, Running),
+    flush_shard_msgs(Ref).
+
+flush_shard_msgs(Ref) ->
+    receive
+        {w2n_shard_ok, Ref, _, _, _} -> flush_shard_msgs(Ref);
+        {w2n_shard_throw, Ref, _, _} -> flush_shard_msgs(Ref)
+    after 0 -> ok
+    end.
 
 partition_funcs(IndexedFuncs, K) ->
     Weighted = [{body_weight(B), Item} || {_, _, B} = Item <- IndexedFuncs],
@@ -560,19 +773,30 @@ emit_data_and_elem_tables(#mi{datas = Datas, elems = Elems, linkage = Link}) ->
     [DataDefs, ElemDefs, "\n"].
 
 format_byte_array(Bin) ->
-    format_bytes(Bin, 0, []).
+    Hex = hex_byte_tuple(),
+    format_byte_lines(Bin, Hex, []).
 
-format_bytes(<<>>, _, Acc) -> lists:reverse(Acc);
-format_bytes(<<B:8>>, Col, Acc) ->
-    Sep = case Col of 0 -> "    "; _ -> "" end,
-    lists:reverse([io_lib:format("~s~bu", [Sep, B]) | Acc]);
-format_bytes(<<B:8, Rest/binary>>, Col, Acc) ->
-    Sep = case Col of 0 -> "    "; _ -> "" end,
-    {End, NextCol} = case Col >= 15 of
-                         true -> {",\n", 0};
-                         false -> {", ", Col + 1}
-                     end,
-    format_bytes(Rest, NextCol, [io_lib:format("~s~bu~s", [Sep, B, End]) | Acc]).
+hex_byte_tuple() ->
+    list_to_tuple([
+        iolist_to_binary(io_lib:format("0x~2.16.0B,", [B]))
+        || B <- lists:seq(0, 255)
+    ]).
+
+format_byte_lines(<<>>, _Hex, Acc) ->
+    lists:reverse(Acc);
+format_byte_lines(<<B0, B1, B2, B3, B4, B5, B6, B7,
+                    B8, B9, B10, B11, B12, B13, B14, B15, Rest/binary>>,
+                  Hex, Acc) ->
+    Line = [<<"    ">>,
+            element(B0 + 1, Hex), element(B1 + 1, Hex), element(B2 + 1, Hex), element(B3 + 1, Hex),
+            element(B4 + 1, Hex), element(B5 + 1, Hex), element(B6 + 1, Hex), element(B7 + 1, Hex),
+            element(B8 + 1, Hex), element(B9 + 1, Hex), element(B10 + 1, Hex), element(B11 + 1, Hex),
+            element(B12 + 1, Hex), element(B13 + 1, Hex), element(B14 + 1, Hex), element(B15 + 1, Hex),
+            <<"\n">>],
+    format_byte_lines(Rest, Hex, [Line | Acc]);
+format_byte_lines(Tail, Hex, Acc) ->
+    Line = [<<"    ">>, [element(B + 1, Hex) || <<B:8>> <= Tail], <<"\n">>],
+    lists:reverse([Line | Acc]).
 
 const_ref_str([{ref_func, F}]) -> io_lib:format("(w2n_ref_t)~b", [F]);
 const_ref_str([{ref_null, _}]) -> "W2N_NULL_REF";
@@ -622,7 +846,8 @@ emit_fn_pointer_tables(#mi{func_types = FTs, canon_ids = CIds, linkage = Link}) 
 %%% -------------------------------------------------------- import wrappers ---
 
 emit_import_wrappers(#mi{imp_funcs = ImpFuncs, types = Types, canon_ids = CIds,
-                         host_imports = HostImports, linkage = Link}) ->
+                         host_imports = HostImports, erlang_imp_set = ErlImpSet,
+                         linkage = Link}) ->
     lists:map(
         fun({Idx, ModBin, NameBin, TIdx}) ->
                 SigId = element(TIdx + 1, CIds),
@@ -631,15 +856,43 @@ emit_import_wrappers(#mi{imp_funcs = ImpFuncs, types = Types, canon_ids = CIds,
                 R = norm_types(R0),
                 RetT = c_ret_type(SigId, R),
                 ParamStr = c_param_decls(P),
-                ArgList = [io_lib:format(", l~b", [I]) || I <- lists:seq(0, length(P) - 1)],
-                TargetFn = resolve_import_c_fn(ModBin, NameBin, length(P), HostImports),
-                RetPrefix = case R of [] -> ""; _ -> "return " end,
-                [io_lib:format("~s~s w2n_fn_~b(w2n_inst_t *inst~s) {\n",
-                               [Link, RetT, Idx, ParamStr]),
-                 "    w2n_tick(&inst->rt);\n",
-                 io_lib:format("    ~s~s(&inst->rt~s);\n", [RetPrefix, TargetFn, ArgList]),
-                 "}\n\n"]
+                case maps:is_key(Idx, ErlImpSet) of
+                    true ->
+                        emit_erlang_import_wrapper(Link, RetT, Idx, SigId, ParamStr, P, R);
+                    false ->
+                        ArgList = [io_lib:format(", l~b", [I]) || I <- lists:seq(0, length(P) - 1)],
+                        TargetFn = resolve_import_c_fn(ModBin, NameBin, length(P), HostImports),
+                        RetPrefix = case R of [] -> ""; _ -> "return " end,
+                        [io_lib:format("~s~s w2n_fn_~b(w2n_inst_t *inst~s) {\n",
+                                       [Link, RetT, Idx, ParamStr]),
+                         "    w2n_tick(&inst->rt);\n",
+                         io_lib:format("    ~s~s(&inst->rt~s);\n", [RetPrefix, TargetFn, ArgList]),
+                         "}\n\n"]
+                end
         end, ImpFuncs).
+
+emit_erlang_import_wrapper(Link, RetT, Idx, SigId, ParamStr, P, R) ->
+    PackArgs = [io_lib:format("    _f->io_vals[~b].~s = l~b;\n", [I, c_val_field(T), I])
+                || {I, T} <- lists:enumerate(0, P)],
+    UnpackRes = case R of
+                    [] -> "";
+                    [T] -> io_lib:format("    return _f->io_vals[0].~s;\n", [c_val_field(T)]);
+                    _ ->
+                        Fields = [io_lib:format("    _mv.r~b = _f->io_vals[~b].~s;\n",
+                                                [I, I, c_val_field(T)])
+                                  || {I, T} <- lists:enumerate(0, R)],
+                        [io_lib:format("    w2n_mv_~b_t _mv;\n", [SigId]),
+                         Fields,
+                         "    return _mv;\n"]
+                end,
+    [io_lib:format("~s~s w2n_fn_~b(w2n_inst_t *inst~s) {\n",
+                   [Link, RetT, Idx, ParamStr]),
+     "    w2n_tick(&inst->rt);\n",
+     "    w2n_fiber_t *_f = w2n_fiber_current_or_trap(&inst->rt);\n",
+     PackArgs,
+     io_lib:format("    w2n_fiber_yield_host(&inst->rt, ~bu, ~bu);\n", [Idx, length(P)]),
+     UnpackRes,
+     "}\n\n"].
 
 resolve_import_c_fn(ModBin, NameBin, Arity, HostImports) ->
     case maps:find({ModBin, NameBin}, HostImports) of
@@ -1924,9 +2177,10 @@ emit_line(#cg{out = Out} = CG, Line) ->
 
 %%% ------------------------------------------------ instantiation & NIF API ---
 
-emit_inst_lifecycle(#mi{mems = Mems, tables = Tables, datas = Datas,
-                        elems = Elems, start = Start, sha256 = Sha256,
-                        uses_wasi = UsesWasi, host_init = HostInit} = MI, Mod) ->
+emit_inst_lifecycle(#mi{mems = Mems, n_imp_mems = NImpMems, tables = Tables,
+                        datas = Datas, elems = Elems, start = Start,
+                        sha256 = Sha256, uses_wasi = UsesWasi,
+                        uses_fibers = UsesFibers, host_init = HostInit} = MI, Mod) ->
     NMems = length(Mems),
     NTables = length(Tables),
     HashBytes = [io_lib:format("0x~2.16.0Bu", [B]) || <<B:8>> <= Sha256],
@@ -1934,9 +2188,18 @@ emit_inst_lifecycle(#mi{mems = Mems, tables = Tables, datas = Datas,
     MemInits = lists:map(
         fun({I, #memtype{limits = #limits{min = Min, max = Max}}}) ->
                 MaxV = case Max of undefined -> 65536; V -> V end,
-                io_lib:format(
-                    "    if (w2n_mem_init(&inst->mems[~b], ~bu, ~bu, max_pages) != 0) return -1;\n",
-                    [I, Min, MaxV])
+                case I < NImpMems of
+                    true ->
+                        io_lib:format(
+                            "    { uint32_t _mp~b = 0u;\n"
+                            "      if (w2n_resolve_mem_pages(env, opts, ~bu, ~bu, ~bu, max_pages, &_mp~b) != 0) return -1;\n"
+                            "      if (w2n_mem_init(&inst->mems[~b], _mp~b, ~bu, max_pages) != 0) return -1; }\n",
+                            [I, I, Min, MaxV, I, I, I, MaxV]);
+                    false ->
+                        io_lib:format(
+                            "    if (w2n_mem_init(&inst->mems[~b], ~bu, ~bu, max_pages) != 0) return -1;\n",
+                            [I, Min, MaxV])
+                end
         end, lists:enumerate(0, Mems)),
 
     TableInits = lists:map(
@@ -1992,6 +2255,11 @@ emit_inst_lifecycle(#mi{mems = Mems, tables = Tables, datas = Datas,
                          end]
                 end,
 
+    FiberInit = case UsesFibers of
+                    true ->
+                        "    if (w2n_fiber_table_init(&inst->rt, env, opts) != 0) return -1;\n";
+                    false -> ""
+                end,
     WasiInit = case UsesWasi of
                    true ->
                        "    if (w2n_wasi_init(&inst->rt, env, opts) != 0) return -2;\n";
@@ -2008,6 +2276,10 @@ emit_inst_lifecycle(#mi{mems = Mems, tables = Tables, datas = Datas,
         "static const uint8_t W2N_MOD_HASH[32] = { ", lists:join(", ", HashBytes), " };\n",
         "static ErlNifResourceType *W2N_INST_RES = NULL;\n\n",
         "static void w2n_inst_cleanup(w2n_inst_t *inst) {\n",
+        "    if (inst->rt.fibers && inst->rt.fibers_dtor) {\n",
+        "        inst->rt.fibers_dtor(inst->rt.fibers);\n",
+        "        inst->rt.fibers = NULL;\n",
+        "    }\n",
         "    if (inst->rt.wasi && inst->rt.wasi_dtor) {\n",
         "        inst->rt.wasi_dtor(inst->rt.wasi);\n",
         "        inst->rt.wasi = NULL;\n",
@@ -2047,6 +2319,7 @@ emit_inst_lifecycle(#mi{mems = Mems, tables = Tables, datas = Datas,
         GlobalInits,
         MemInits,
         TableInits,
+        FiberInit,
         WasiInit,
         HostInitCode,
         "    return 0;\n",
@@ -2105,55 +2378,65 @@ emit_nif_layer(#mi{mod_name = ModName, datas = Datas, elems = Elems,
                        0 -> "0u";
                        _ -> "(uint32_t)sizeof(inst->g)"
                    end,
+    HasErlImps = map_size(MI#mi.erlang_imp_set) > 0,
     DirectNifs = [emit_direct_export_nif(MI, E)
                   || #{direct_nif := true} = E <- FuncExports],
     DirectEntries = [io_lib:format(
                          "    {\"nif_e~b\", ~b, nif_e~b, ERL_NIF_DIRTY_JOB_CPU_BOUND},\n",
                          [EIdx, length(P) + 3, EIdx])
                      || #{export_idx := EIdx, params := P, direct_nif := true} <- FuncExports],
-    CallIdxCases = [emit_call_idx_case(MI, E) || E <- FuncExports],
+    CallIdxCases = case HasErlImps of
+                       true -> [];
+                       false -> [emit_call_idx_case(MI, E) || E <- FuncExports]
+                   end,
     GlobalCases = [emit_global_get_case(G) || G <- GlobalExports],
 
     [
         emit_common_nif_helpers(),
         DirectNifs,
-        "static ERL_NIF_TERM nif_call_idx(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {\n",
-        "    w2n_inst_t *inst;\n",
-        "    unsigned int eidx;\n",
-        "    uint64_t fuel = 0;\n",
-        "    int fuel_inf = 1;\n",
-        "    int64_t timeout_us = 0;\n",
-        "    (void)argc;\n",
-        "    if (!enif_get_resource(env, argv[0], W2N_INST_RES, (void **)&inst)) return enif_make_badarg(env);\n",
-        "    if (!enif_get_uint(env, argv[1], &eidx)) return enif_make_badarg(env);\n",
-        "    if (!w2n_parse_budget(env, argv[3], argv[4], &fuel, &fuel_inf, &timeout_us)) return enif_make_badarg(env);\n",
-        "    int st = w2n_acquire(&inst->rt);\n",
-        "    if (st != W2N_IDLE) return w2n_state_error(env, st);\n",
-        "    volatile uint8_t sp_anchor = 0;\n",
-        "    ErlNifMonitor mon;\n",
-        "    int mon_ok = 0;\n",
-        "    w2n_begin_call(env, &inst->rt, fuel, fuel_inf, timeout_us, &mon, &mon_ok, (uintptr_t)&sp_anchor);\n",
-        "    ERL_NIF_TERM res = 0;\n",
-        "    int trapped = setjmp(inst->rt.jmp);\n",
-        "    if (trapped == 0) {\n",
-        "        switch (eidx) {\n",
-        CallIdxCases,
-        "        default: res = w2n_make_error_map(env, \"link\", \"unknown_export\", \"unknown export\"); break;\n",
-        "        }\n",
-        "    } else if (trapped == (int)W2N_TRAP_WASI_EXIT) {\n",
-        "        if (inst->rt.exit_code == 0) {\n",
-        "            res = enif_make_tuple2(env, enif_make_atom(env, \"ok\"), enif_make_list(env, 0));\n",
-        "        } else {\n",
-        "            res = enif_make_tuple2(env, enif_make_atom(env, \"error\"),\n",
-        "                enif_make_tuple2(env, enif_make_atom(env, \"exit\"), enif_make_int(env, inst->rt.exit_code)));\n",
-        "        }\n",
-        "    } else {\n",
-        "        res = w2n_make_trap_error(env, &inst->rt);\n",
-        "    }\n",
-        "    w2n_end_call(env, &inst->rt, &mon, mon_ok);\n",
-        "    w2n_release(&inst->rt);\n",
-        "    return res;\n",
-        "}\n\n",
+        case HasErlImps of
+            true -> "";
+            false ->
+                [
+                    "static ERL_NIF_TERM nif_call_idx(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {\n",
+                    "    w2n_inst_t *inst;\n",
+                    "    unsigned int eidx;\n",
+                    "    uint64_t fuel = 0;\n",
+                    "    int fuel_inf = 1;\n",
+                    "    int64_t timeout_us = 0;\n",
+                    "    (void)argc;\n",
+                    "    if (!enif_get_resource(env, argv[0], W2N_INST_RES, (void **)&inst)) return enif_make_badarg(env);\n",
+                    "    if (!enif_get_uint(env, argv[1], &eidx)) return enif_make_badarg(env);\n",
+                    "    if (!w2n_parse_budget(env, argv[3], argv[4], &fuel, &fuel_inf, &timeout_us)) return enif_make_badarg(env);\n",
+                    "    int st = w2n_acquire(&inst->rt);\n",
+                    "    if (st != W2N_IDLE) return w2n_state_error(env, st);\n",
+                    "    volatile uint8_t sp_anchor = 0;\n",
+                    "    ErlNifMonitor mon;\n",
+                    "    int mon_ok = 0;\n",
+                    "    w2n_begin_call(env, &inst->rt, fuel, fuel_inf, timeout_us, &mon, &mon_ok, (uintptr_t)&sp_anchor);\n",
+                    "    ERL_NIF_TERM res = 0;\n",
+                    "    int trapped = setjmp(inst->rt.jmp);\n",
+                    "    if (trapped == 0) {\n",
+                    "        switch (eidx) {\n",
+                    CallIdxCases,
+                    "        default: res = w2n_make_error_map(env, \"link\", \"unknown_export\", \"unknown export\"); break;\n",
+                    "        }\n",
+                    "    } else if (trapped == (int)W2N_TRAP_WASI_EXIT) {\n",
+                    "        if (inst->rt.exit_code == 0) {\n",
+                    "            res = enif_make_tuple2(env, enif_make_atom(env, \"ok\"), enif_make_list(env, 0));\n",
+                    "        } else {\n",
+                    "            res = enif_make_tuple2(env, enif_make_atom(env, \"error\"),\n",
+                    "                enif_make_tuple2(env, enif_make_atom(env, \"exit\"), enif_make_int(env, inst->rt.exit_code)));\n",
+                    "        }\n",
+                    "    } else {\n",
+                    "        res = w2n_make_trap_error(env, &inst->rt);\n",
+                    "    }\n",
+                    "    w2n_end_call(env, &inst->rt, &mon, mon_ok);\n",
+                    "    w2n_release(&inst->rt);\n",
+                    "    return res;\n",
+                    "}\n\n"
+                ]
+        end,
 
         "static ERL_NIF_TERM nif_new(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {\n",
         "    (void)argc;\n",
@@ -2403,6 +2686,11 @@ emit_nif_layer(#mi{mod_name = ModName, datas = Datas, elems = Elems,
         end,
         "}\n\n",
 
+        case MI#mi.uses_fibers of
+            true -> emit_fiber_nif_layer(MI, FuncExports);
+            false -> ""
+        end,
+
         "static int w2n_on_load(ErlNifEnv *env, void **priv, ERL_NIF_TERM info) {\n",
         "    ErlNifResourceTypeInit init;\n",
         "    memset(&init, 0, sizeof(init));\n",
@@ -2432,7 +2720,10 @@ emit_nif_layer(#mi{mod_name = ModName, datas = Datas, elems = Elems,
         "static ErlNifFunc w2n_nif_funcs[] = {\n",
         "    {\"nif_new\", 1, nif_new, ERL_NIF_DIRTY_JOB_CPU_BOUND},\n",
         "    {\"nif_destroy\", 1, nif_destroy, 0},\n",
-        "    {\"nif_call_idx\", 5, nif_call_idx, ERL_NIF_DIRTY_JOB_CPU_BOUND},\n",
+        case HasErlImps of
+            true -> "";
+            false -> "    {\"nif_call_idx\", 5, nif_call_idx, ERL_NIF_DIRTY_JOB_CPU_BOUND},\n"
+        end,
         "    {\"nif_read_memory\", 4, nif_read_memory, 0},\n",
         "    {\"nif_write_memory\", 4, nif_write_memory, 0},\n",
         "    {\"nif_memory_size\", 2, nif_memory_size, 0},\n",
@@ -2443,6 +2734,13 @@ emit_nif_layer(#mi{mod_name = ModName, datas = Datas, elems = Elems,
         "    {\"nif_read_output\", 1, nif_read_output, 0},\n",
         "    {\"nif_host_call\", 2, nif_host_call, 0},\n",
         "    {\"nif_host_ctl\", 1, nif_host_ctl, 0},\n",
+        case MI#mi.uses_fibers of
+            true ->
+                "    {\"nif_start_fiber\", 5, nif_start_fiber, ERL_NIF_DIRTY_JOB_CPU_BOUND},\n"
+                "    {\"nif_resume_fiber\", 6, nif_resume_fiber, ERL_NIF_DIRTY_JOB_CPU_BOUND},\n"
+                "    {\"nif_drop_fiber\", 2, nif_drop_fiber, 0},\n";
+            false -> ""
+        end,
         DirectEntries,
         "};\n\n",
         io_lib:format("ERL_NIF_INIT(~s, w2n_nif_funcs, w2n_on_load, NULL, NULL, ~s)\n",
@@ -2687,3 +2985,300 @@ c_make_fn(f64) -> "w2n_make_f64";
 c_make_fn(v128) -> "w2n_make_v128";
 c_make_fn(funcref) -> "w2n_make_funcref";
 c_make_fn(externref) -> "w2n_make_externref".
+
+c_val_field(i32) -> "i32";
+c_val_field(i64) -> "i64";
+c_val_field(f32) -> "f32";
+c_val_field(f64) -> "f64";
+c_val_field(v128) -> "v128";
+c_val_field(funcref) -> "ref";
+c_val_field(externref) -> "ref".
+
+%%% --------------------------------------------------- fiber NIF codegen ---
+
+emit_fiber_nif_layer(#mi{imp_funcs = ImpFuncs, types = Types,
+                         func_types = FTs, canon_ids = CIds,
+                         erlang_imp_set = ErlImpSet,
+                         has_cross_tail = HasTail}, FuncExports) ->
+    UnpackExpCases = [emit_fiber_unpack_exp_case(E) || E <- FuncExports],
+    RunExpCases = [emit_fiber_run_exp_case(FTs, CIds, HasTail, E) || E <- FuncExports],
+    PackExpCases = [emit_fiber_pack_exp_case(E) || E <- FuncExports],
+    ErlImps = [{Idx, element(TIdx + 1, Types)}
+               || {Idx, _, _, TIdx} <- ImpFuncs,
+                  maps:is_key(Idx, ErlImpSet)],
+    PackImpCases = [emit_fiber_pack_imp_case(Idx, FT) || {Idx, FT} <- ErlImps],
+    UnpackImpCases = [emit_fiber_unpack_imp_case(Idx, FT) || {Idx, FT} <- ErlImps],
+    [
+        "static int w2n_fiber_unpack_exp_args(ErlNifEnv *env, uint32_t eidx,\n"
+        "                                     ERL_NIF_TERM list, w2n_val_t *vals) {\n"
+        "    (void)env; (void)list; (void)vals;\n"
+        "    switch (eidx) {\n",
+        UnpackExpCases,
+        "    default: return -1;\n"
+        "    }\n"
+        "}\n\n",
+
+        "static void w2n_fiber_run_export(w2n_fiber_t *f) {\n"
+        "    w2n_inst_t *inst = (w2n_inst_t *)f->inst;\n"
+        "    (void)inst;\n"
+        "    switch (f->export_idx) {\n",
+        RunExpCases,
+        "    default: break;\n"
+        "    }\n"
+        "}\n\n",
+
+        "static ERL_NIF_TERM w2n_fiber_pack_exp_results(ErlNifEnv *env, uint32_t eidx,\n"
+        "                                               const w2n_val_t *vals) {\n"
+        "    (void)vals;\n"
+        "    switch (eidx) {\n",
+        PackExpCases,
+        "    default: return enif_make_tuple2(env, enif_make_atom(env, \"ok\"), enif_make_list(env, 0));\n"
+        "    }\n"
+        "}\n\n",
+
+        "static ERL_NIF_TERM w2n_fiber_pack_imp_args(ErlNifEnv *env, uint32_t imp_idx,\n"
+        "                                            const w2n_val_t *vals) {\n"
+        "    (void)vals;\n"
+        "    switch (imp_idx) {\n",
+        PackImpCases,
+        "    default: return enif_make_list(env, 0);\n"
+        "    }\n"
+        "}\n\n",
+
+        "static int w2n_fiber_unpack_imp_results(ErlNifEnv *env, uint32_t imp_idx,\n"
+        "                                        ERL_NIF_TERM list, w2n_val_t *vals) {\n"
+        "    (void)env; (void)list; (void)vals;\n"
+        "    switch (imp_idx) {\n",
+        UnpackImpCases,
+        "    default: return 0;\n"
+        "    }\n"
+        "}\n\n",
+
+        "static ERL_NIF_TERM w2n_fiber_finish_slice(ErlNifEnv *env, w2n_inst_t *inst,\n"
+        "                                           w2n_fiber_t *f) {\n"
+        "    w2n_fiber_table_t *ft = (w2n_fiber_table_t *)inst->rt.fibers;\n"
+        "    ERL_NIF_TERM res;\n"
+        "    if (f->yield_kind == W2N_FY_HOST_CALL) {\n"
+        "        ERL_NIF_TERM args = w2n_fiber_pack_imp_args(env, f->yield_imp_idx, f->io_vals);\n"
+        "        return enif_make_tuple4(\n"
+        "            env, enif_make_atom(env, \"host_call\"),\n"
+        "            enif_make_uint64(env, f->id),\n"
+        "            enif_make_uint(env, f->yield_imp_idx),\n"
+        "            args);\n"
+        "    }\n"
+        "    if (f->yield_kind == W2N_FY_DONE) {\n"
+        "        res = w2n_fiber_pack_exp_results(env, f->export_idx, f->io_vals);\n"
+        "    } else if (f->yield_kind == W2N_FY_WASI_EXIT) {\n"
+        "        if (inst->rt.exit_code == 0) {\n"
+        "            res = enif_make_tuple2(env, enif_make_atom(env, \"ok\"), enif_make_list(env, 0));\n"
+        "        } else {\n"
+        "            res = enif_make_tuple2(env, enif_make_atom(env, \"error\"),\n"
+        "                enif_make_tuple2(env, enif_make_atom(env, \"exit\"),\n"
+        "                                 enif_make_int(env, inst->rt.exit_code)));\n"
+        "        }\n"
+        "    } else {\n"
+        "        res = w2n_make_trap_error(env, &inst->rt);\n"
+        "    }\n"
+        "    w2n_fiber_remove(ft, f);\n"
+        "    w2n_fiber_free_one(f);\n"
+        "    return res;\n"
+        "}\n\n",
+
+        "static ERL_NIF_TERM nif_start_fiber(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {\n"
+        "    w2n_inst_t *inst;\n"
+        "    unsigned int eidx = 0;\n"
+        "    uint64_t fuel = 0; int fuel_inf = 1; int64_t timeout_us = 0;\n"
+        "    (void)argc;\n"
+        "    if (!enif_get_resource(env, argv[0], W2N_INST_RES, (void **)&inst) ||\n"
+        "        !enif_get_uint(env, argv[1], &eidx) ||\n"
+        "        !w2n_parse_budget(env, argv[3], argv[4], &fuel, &fuel_inf, &timeout_us))\n"
+        "        return enif_make_badarg(env);\n"
+        "    w2n_val_t args_buf[W2N_FIBER_MAX_VALS];\n"
+        "    memset(args_buf, 0, sizeof(args_buf));\n"
+        "    int urc = w2n_fiber_unpack_exp_args(env, eidx, argv[2], args_buf);\n"
+        "    if (urc == -1) return w2n_make_error_map(env, \"link\", \"unknown_export\", \"unknown export\");\n"
+        "    if (urc != 0) return enif_make_badarg(env);\n"
+        "    int st = w2n_acquire(&inst->rt);\n"
+        "    if (st != W2N_IDLE) return w2n_state_error(env, st);\n"
+        "    w2n_fiber_t *f = w2n_fiber_alloc(&inst->rt, inst, eidx, w2n_fiber_run_export);\n"
+        "    if (!f) {\n"
+        "        w2n_release(&inst->rt);\n"
+        "        return w2n_make_error_map(env, \"exhaustion\", \"max_fibers\", \"maximum fibers reached or out of memory\");\n"
+        "    }\n"
+        "    memcpy(f->io_vals, args_buf, sizeof(args_buf));\n"
+        "    w2n_fiber_run_slice(env, &inst->rt, f, fuel, fuel_inf, timeout_us);\n"
+        "    ERL_NIF_TERM res = w2n_fiber_finish_slice(env, inst, f);\n"
+        "    w2n_release(&inst->rt);\n"
+        "    return res;\n"
+        "}\n\n",
+
+        "static ERL_NIF_TERM nif_resume_fiber(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {\n"
+        "    w2n_inst_t *inst;\n"
+        "    ErlNifUInt64 fid = 0;\n"
+        "    char status[16];\n"
+        "    uint64_t fuel = 0; int fuel_inf = 1; int64_t timeout_us = 0;\n"
+        "    (void)argc;\n"
+        "    if (!enif_get_resource(env, argv[0], W2N_INST_RES, (void **)&inst) ||\n"
+        "        !enif_get_uint64(env, argv[1], &fid) ||\n"
+        "        !enif_get_atom(env, argv[2], status, sizeof(status), ERL_NIF_LATIN1) ||\n"
+        "        !w2n_parse_budget(env, argv[4], argv[5], &fuel, &fuel_inf, &timeout_us))\n"
+        "        return enif_make_badarg(env);\n"
+        "    int is_trap = 0;\n"
+        "    if (strcmp(status, \"ok\") == 0) { is_trap = 0; }\n"
+        "    else if (strcmp(status, \"trap\") == 0) { is_trap = 1; }\n"
+        "    else { return enif_make_badarg(env); }\n"
+        "    int st = w2n_acquire(&inst->rt);\n"
+        "    if (st != W2N_IDLE) return w2n_state_error(env, st);\n"
+        "    w2n_fiber_table_t *ft = (w2n_fiber_table_t *)inst->rt.fibers;\n"
+        "    w2n_fiber_t *f = ft ? w2n_fiber_find(ft, (uint64_t)fid) : NULL;\n"
+        "    if (!f || f->state != W2N_FIBER_PARKED) {\n"
+        "        w2n_release(&inst->rt);\n"
+        "        return w2n_make_error_map(env, \"invalid\", \"unknown_fiber\", \"unknown fiber\");\n"
+        "    }\n"
+        "    if (is_trap) {\n"
+        "        ErlNifBinary mb;\n"
+        "        if (enif_inspect_iolist_as_binary(env, argv[3], &mb)) {\n"
+        "            size_t n = mb.size < sizeof(inst->rt.host_err) - 1 ? mb.size : sizeof(inst->rt.host_err) - 1;\n"
+        "            if (n > 0) memcpy(inst->rt.host_err, mb.data, n);\n"
+        "            inst->rt.host_err[n] = '\\0';\n"
+        "        } else {\n"
+        "            w2n_set_host_err(&inst->rt, \"host error\");\n"
+        "        }\n"
+        "        f->resume_trap = 1;\n"
+        "    } else {\n"
+        "        if (!w2n_fiber_unpack_imp_results(env, f->yield_imp_idx, argv[3], f->io_vals)) {\n"
+        "            w2n_fiber_remove(ft, f);\n"
+        "            w2n_fiber_free_one(f);\n"
+        "            w2n_release(&inst->rt);\n"
+        "            return w2n_make_error_map(env, \"trap\", \"host_error\", \"invalid host import return value\");\n"
+        "        }\n"
+        "        f->resume_trap = 0;\n"
+        "    }\n"
+        "    w2n_fiber_run_slice(env, &inst->rt, f, fuel, fuel_inf, timeout_us);\n"
+        "    ERL_NIF_TERM res = w2n_fiber_finish_slice(env, inst, f);\n"
+        "    w2n_release(&inst->rt);\n"
+        "    return res;\n"
+        "}\n\n",
+
+        "static ERL_NIF_TERM nif_drop_fiber(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {\n"
+        "    w2n_inst_t *inst;\n"
+        "    ErlNifUInt64 fid = 0;\n"
+        "    (void)argc;\n"
+        "    if (!enif_get_resource(env, argv[0], W2N_INST_RES, (void **)&inst) ||\n"
+        "        !enif_get_uint64(env, argv[1], &fid))\n"
+        "        return enif_make_badarg(env);\n"
+        "    int st = w2n_acquire(&inst->rt);\n"
+        "    if (st != W2N_IDLE) return w2n_state_error(env, st);\n"
+        "    w2n_fiber_table_t *ft = (w2n_fiber_table_t *)inst->rt.fibers;\n"
+        "    w2n_fiber_t *f = ft ? w2n_fiber_find(ft, (uint64_t)fid) : NULL;\n"
+        "    ERL_NIF_TERM res;\n"
+        "    if (!f) {\n"
+        "        res = w2n_make_error_map(env, \"invalid\", \"unknown_fiber\", \"unknown fiber\");\n"
+        "    } else {\n"
+        "        w2n_fiber_remove(ft, f);\n"
+        "        w2n_fiber_free_one(f);\n"
+        "        res = enif_make_atom(env, \"ok\");\n"
+        "    }\n"
+        "    w2n_release(&inst->rt);\n"
+        "    return res;\n"
+        "}\n\n"
+    ].
+
+emit_fiber_unpack_exp_case(#{export_idx := EIdx, params := P}) ->
+    Steps = [io_lib:format(
+                 "        if (!enif_get_list_cell(env, _cur, &_h, &_cur) || !~s(env, _h, &vals[~b].~s)) return -2;\n",
+                 [c_get_fn(T), I, c_val_field(T)])
+             || {I, T} <- lists:enumerate(0, P)],
+    [io_lib:format("    case ~bu: {\n        ERL_NIF_TERM _cur = list;\n", [EIdx]),
+     case P of [] -> ""; _ -> "        ERL_NIF_TERM _h;\n" end,
+     Steps,
+     "        return enif_is_empty_list(env, _cur) ? 0 : -2;\n    }\n"].
+
+emit_fiber_run_exp_case(FTs, CIds, HasTail, #{export_idx := EIdx, func_idx := FIdx,
+                                              params := P, results := R}) ->
+    TIdx = element(FIdx + 1, FTs),
+    SigId = element(TIdx + 1, CIds),
+    Args = [io_lib:format(", f->io_vals[~b].~s", [I, c_val_field(T)])
+            || {I, T} <- lists:enumerate(0, P)],
+    Call = io_lib:format("w2n_fn_~b(inst~s)", [FIdx, Args]),
+    Body = case R of
+               [] ->
+                   [io_lib:format("        ~s;\n", [Call]),
+                    case HasTail of
+                        true -> "        if (W2N_UNLIKELY(inst->rt.has_tail)) w2n_run_tail_trampoline(inst);\n";
+                        false -> ""
+                    end];
+               [T] ->
+                   [io_lib:format("        ~s _r0 = ~s;\n", [c_type(T), Call]),
+                    case HasTail of
+                        true ->
+                            io_lib:format(
+                                "        if (W2N_UNLIKELY(inst->rt.has_tail)) { w2n_run_tail_trampoline(inst); ~s }\n",
+                                [unpack_tail_val("_r0", T, 0)]);
+                        false -> ""
+                    end,
+                    io_lib:format("        f->io_vals[0].~s = _r0;\n", [c_val_field(T)])];
+               _ ->
+                   N = length(R),
+                   Fields = [io_lib:format("_mv.r~b", [I]) || I <- lists:seq(0, N - 1)],
+                   Stores = [io_lib:format("        f->io_vals[~b].~s = _mv.r~b;\n",
+                                           [I, c_val_field(T), I])
+                             || {I, T} <- lists:enumerate(0, R)],
+                   [io_lib:format("        w2n_mv_~b_t _mv = ~s;\n", [SigId, Call]),
+                    case HasTail of
+                        true ->
+                            io_lib:format(
+                                "        if (W2N_UNLIKELY(inst->rt.has_tail)) { w2n_run_tail_trampoline(inst); ~s }\n",
+                                [unpack_tail_vals(Fields, R, 0)]);
+                        false -> ""
+                    end,
+                    Stores]
+           end,
+    [io_lib:format("    case ~bu: {\n", [EIdx]), Body, "        break;\n    }\n"].
+
+emit_fiber_pack_exp_case(#{export_idx := EIdx, results := R}) ->
+    case R of
+        [] ->
+            io_lib:format(
+                "    case ~bu: return enif_make_tuple2(env, enif_make_atom(env, \"ok\"), enif_make_list(env, 0));\n",
+                [EIdx]);
+        [T] ->
+            io_lib:format(
+                "    case ~bu: return enif_make_tuple2(env, enif_make_atom(env, \"ok\"), enif_make_list1(env, ~s(env, vals[0].~s)));\n",
+                [EIdx, c_make_fn(T), c_val_field(T)]);
+        _ ->
+            N = length(R),
+            Elems = [io_lib:format("~s(env, vals[~b].~s)", [c_make_fn(T), I, c_val_field(T)])
+                     || {I, T} <- lists:enumerate(0, R)],
+            io_lib:format(
+                "    case ~bu: { ERL_NIF_TERM _rs[~b] = { ~s }; return enif_make_tuple2(env, enif_make_atom(env, \"ok\"), enif_make_list_from_array(env, _rs, ~b)); }\n",
+                [EIdx, N, lists:join(", ", Elems), N])
+    end.
+
+emit_fiber_pack_imp_case(Idx, #functype{params = P0}) ->
+    P = norm_types(P0),
+    case P of
+        [] ->
+            io_lib:format("    case ~bu: return enif_make_list(env, 0);\n", [Idx]);
+        [T] ->
+            io_lib:format("    case ~bu: return enif_make_list1(env, ~s(env, vals[0].~s));\n",
+                          [Idx, c_make_fn(T), c_val_field(T)]);
+        _ ->
+            N = length(P),
+            Elems = [io_lib:format("~s(env, vals[~b].~s)", [c_make_fn(T), I, c_val_field(T)])
+                     || {I, T} <- lists:enumerate(0, P)],
+            io_lib:format(
+                "    case ~bu: { ERL_NIF_TERM _as[~b] = { ~s }; return enif_make_list_from_array(env, _as, ~b); }\n",
+                [Idx, N, lists:join(", ", Elems), N])
+    end.
+
+emit_fiber_unpack_imp_case(Idx, #functype{results = R0}) ->
+    R = norm_types(R0),
+    Steps = [io_lib:format(
+                 "        if (!enif_get_list_cell(env, _cur, &_h, &_cur) || !~s(env, _h, &vals[~b].~s)) return 0;\n",
+                 [c_get_fn(T), I, c_val_field(T)])
+             || {I, T} <- lists:enumerate(0, R)],
+    [io_lib:format("    case ~bu: {\n        ERL_NIF_TERM _cur = list;\n", [Idx]),
+     case R of [] -> ""; _ -> "        ERL_NIF_TERM _h;\n" end,
+     Steps,
+     "        return enif_is_empty_list(env, _cur) ? 1 : 0;\n    }\n"].

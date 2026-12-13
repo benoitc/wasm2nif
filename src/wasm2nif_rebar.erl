@@ -172,6 +172,9 @@ cache_key(WasmBytes, BaseDir, Entry) ->
         maps:get(opt_level, Entry, "-O2"),
         maps:get(cflags, Entry, []),
         maps:get(wasi, Entry, auto),
+        maps:get(fibers, Entry, false),
+        maps:get(erlang_imports, Entry, none),
+        maps:get(keep_custom_sections, Entry, []),
         maps:get(host_imports, Entry, #{}),
         maps:get(host_init, Entry, undefined),
         maps:get(host_on_load, Entry, undefined),
@@ -184,7 +187,8 @@ cache_key(WasmBytes, BaseDir, Entry) ->
     %% Hash runtime headers and any host headers so header edits invalidate cache.
     PrivDir = wasm2nif:priv_c_src_dir(),
     RtHdrs = [filename:join(PrivDir, H)
-              || H <- ["wasm2nif_rt.h", "wasm2nif_simd.h", "wasm2nif_wasi.h"]],
+              || H <- ["wasm2nif_rt.h", "wasm2nif_simd.h",
+                       "wasm2nif_wasi.h", "wasm2nif_fiber.h"]],
     HostHdrs = [resolve_path(BaseDir, H) || H <- maps:get(host_headers, Entry, [])],
     Ctx4 = lists:foldl(
         fun(P, C) ->

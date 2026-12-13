@@ -8,8 +8,8 @@ Build-time WebAssembly to portable C11 BEAM NIF compiler.
 - **Zero runtime dependency:** the emitted Erlang module and `.so` NIF have **zero runtime dependency on `erlang_wasm` or `wasm2nif`**.
 - **Portable C11, no JIT, no `PROT_EXEC`, no `SIGSEGV` handlers:** compiles with standard `cc -std=c11 -O2 -Wall -Wextra -Werror` on macOS ARM64, Linux x86-64, Linux ARM64, BSD, and strict no-JIT containers.
 - **Non-blocking BEAM integration:** every guest call runs on a dirty CPU scheduler (`ERL_NIF_DIRTY_JOB_CPU_BOUND`) with instant caller cancellation via `enif_monitor_process`, exact `fuel` and wall-clock `timeout` budgets, C call-depth and stack-pointer guards, `setjmp`/`longjmp` traps, and an atomic `IDLE`/`BUSY`/`DESTROYED` re-entry guard.
-- **Full WebAssembly 2.0 + SIMD128:** `i32`/`i64`/`f32`/`f64`, bulk memory, reference types & table operations, multi-value returns, tail calls (`return_call` / `return_call_indirect`), full 128-bit SIMD128 (`v128`), and multi-file C sharding (`shards => K`) for parallel `cc -c`.
-- **Sparse 4 KiB snapshots & capability-scoped WASI Preview 1:** `snapshot/1` and `restore/2` skip zero 4 KiB chunks; optional `wasm2nif_wasi.h` implements TOCTOU-safe `openat(..., O_NOFOLLOW)` + `(st_dev, st_ino)` root checks so symlinks and `..` can never escape preopened directories.
+- **Full WebAssembly 2.0 + SIMD128:** `i32`/`i64`/`f32`/`f64`, bulk memory, imported non-shared 32-bit memories, reference types & table operations, multi-value returns, tail calls (`return_call` / `return_call_indirect`), full 128-bit SIMD128 (`v128`), and parallel multi-file C sharding (`shards => K`).
+- **Sparse 4 KiB snapshots, WASI Preview 1 & cooperative fibers:** `snapshot/1` and `restore/2` skip zero 4 KiB chunks; optional `wasm2nif_wasi.h` implements TOCTOU-safe `openat(..., O_NOFOLLOW)` + `(st_dev, st_ino)` root checks; optional `wasm2nif_fiber.h` adds stackful cooperative fibers and Erlang import callbacks (`erlang_imports`).
 
 Dynamic or untrusted `.wasm` bytes uploaded at runtime remain in `erlang_wasm`.
 
@@ -107,11 +107,13 @@ Every compiled module exports:
 
 | Function | Description |
 | --- | --- |
-| `new/0`, `new/1` | Instantiate the Wasm module (`max_memory_pages`, `max_call_depth`, `max_stack_bytes`, `fuel`, `timeout`, `args`, `env`, `stdin`, `stdout`, `stderr`, `dirs`, plus custom host options). |
-| `destroy/1` | Atomically transition `IDLE -> DESTROYED` and release linear memory, tables, WASI descriptors, and host state. |
+| `new/0`, `new/1` | Instantiate the Wasm module (`max_memory_pages`, `memory_pages`, `max_call_depth`, `max_stack_bytes`, `max_fibers`, `fiber_stack_bytes`, `imports`, `fuel`, `timeout`, `args`, `env`, `stdin`, `stdout`, `stderr`, `dirs`, plus custom host options). |
+| `destroy/1` | Atomically transition `IDLE -> DESTROYED` and release linear memory, tables, fibers, WASI descriptors, and host state. |
 | `call/3`, `call/4` | Invoke an exported function by binary name (`call(Inst, <<"fn">>, Args, #{fuel => ..., timeout => ...})`). |
 | `<export>/N`, `<export>/(N+1)` | Direct typed Erlang wrapper for every safe-identifier Wasm export (e.g., `Mod:fib(Inst, 27)` and `Mod:fib(Inst, 27, Opts)`). |
 | `exports/0` | Map of exported function names to `{func, Params, Results}`. |
+| `sha256/0`, `imports/0`, `custom_sections/0` | Module SHA-256 hash, declared import metadata, and custom sections retained by `keep_custom_sections`. |
+| `start_fiber/3,4`, `resume_fiber/3,4`, `drop_fiber/2` | Cooperative stackful fiber control (exported when compiled with `fibers => true` or `erlang_imports`). |
 | `get_global/2` | Read an exported global by binary name. |
 | `read_memory/3,4`, `write_memory/3,4`, `memory_size/1,2` | Bounds-checked access to linear memory (default memory index `0`). |
 | `snapshot/1` | Capture sparse 4 KiB snapshot binary (module SHA-256 header + globals + tables + dropped segment flags + non-zero 4 KiB memory chunks). |
@@ -146,6 +148,7 @@ All guest failures return structured error maps `{error, #{class := ..., kind :=
 | `priv/c_src/wasm2nif_rt.h` | Portable C11 runtime: bounds checks, UB-free arithmetic, IEEE-754 floats, `setjmp` traps, process monitor cancellation, stack guard, sparse 4 KiB snapshots. |
 | `priv/c_src/wasm2nif_simd.h` | Portable C11 WebAssembly SIMD128 (`v128`) implementation. |
 | `priv/c_src/wasm2nif_wasi.h` | Optional capability-scoped C11 WASI Preview 1 shim. |
+| `priv/c_src/wasm2nif_fiber.h` | Optional portable cooperative stackful fiber runtime (`aarch64`, `x86_64`, POSIX `ucontext` fallback, ASan hooks). |
 
 ---
 
@@ -158,12 +161,15 @@ rebar3 ct --suite=test/wasm2nif_core_SUITE
 # WASI Preview 1 functional + security confinement, snapshots, rebar3 SHA-256 cache
 rebar3 ct --suite=test/wasm2nif_wasi_rebar_SUITE
 
+# Cooperative fibers, erlang_imports, imported memories, module metadata
+rebar3 ct --suite=test/wasm2nif_fiber_SUITE
+
 # Full WebAssembly 2.0 + SIMD128 differential spec suite (129 .wast suites vs erlang_wasm)
 rebar3 ct --suite=test/wasm2nif_spec_SUITE
 
 # Run under UBSan (or ASan on Linux)
 WASM2NIF_SANITIZE=undefined UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
-  rebar3 ct --suite=test/wasm2nif_core_SUITE,test/wasm2nif_wasi_rebar_SUITE
+  rebar3 ct --suite=test/wasm2nif_core_SUITE,test/wasm2nif_wasi_rebar_SUITE,test/wasm2nif_fiber_SUITE
 ```
 
 See [BENCHMARKS.md](BENCHMARKS.md) for head-to-head paired benchmark results across macOS ARM64 (`mini01`) and Linux x86-64 (`lab01`) comparing `wasm2nif`, `erlang_wasm`, and `erlang-wasmtime`.

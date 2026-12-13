@@ -60,6 +60,9 @@ Options:
 - `cflags`: extra C compiler flags list (default `[]`)
 - `include_dirs`: extra `-I` include directories for C compilation (default `[]`)
 - `wasi`: `auto` (default) | `true` | `false`
+- `fibers`: boolean (default `false`); enables cooperative fibers (`start_fiber/3,4`, `resume_fiber/3,4`, `drop_fiber/2`)
+- `erlang_imports`: `none` (default) | `all` | `[{ModBin, NameBin}]`; routes matching imports to Erlang callbacks via fibers
+- `keep_custom_sections`: `[NameBin]` (default `[]`); custom sections exposed by `custom_sections/0`
 - `host_headers`: extra C header filenames/paths to `#include`
 - `host_imports`: `#{{ModBin, NameBin} => CFuncName}`
 - `host_init`: optional C init function name `int fn(w2n_rt_t *, ErlNifEnv *, ERL_NIF_TERM)`
@@ -114,7 +117,7 @@ decode_and_validate(Bytes) ->
 emit_and_build(ModuleName, ShaHex,
                #{files := CFilesSpec, exports := ExportMeta,
                  uses_simd := UsesSimd, uses_wasi := UsesWasi,
-                 shards := Shards},
+                 uses_fibers := UsesFibers, shards := Shards},
                Opts) ->
     OutDir = to_list(maps:get(out_dir, Opts, ".")),
     CDir = to_list(maps:get(c_dir, Opts, OutDir)),
@@ -132,7 +135,7 @@ emit_and_build(ModuleName, ShaHex,
     %% Copy runtime headers into c_dir so generated C is 100% self-contained.
     case EmitHeaders of
         true ->
-            ok = copy_runtime_headers(CDir, UsesSimd, UsesWasi);
+            ok = copy_runtime_headers(CDir, UsesSimd, UsesWasi, UsesFibers);
         false ->
             ok
     end,
@@ -544,11 +547,12 @@ compile_and_maybe_load_erl(ErlPath, OutDir, ModuleName, Load) ->
 
 %%% ------------------------------------------------------ runtime headers ---
 
-copy_runtime_headers(CDir, UsesSimd, UsesWasi) ->
+copy_runtime_headers(CDir, UsesSimd, UsesWasi, UsesFibers) ->
     SrcDir = priv_c_src_dir(),
     Needed = ["wasm2nif_rt.h"] ++
              ["wasm2nif_simd.h" || UsesSimd] ++
-             ["wasm2nif_wasi.h" || UsesWasi],
+             ["wasm2nif_wasi.h" || UsesWasi] ++
+             ["wasm2nif_fiber.h" || UsesFibers],
     lists:foreach(
         fun(Hdr) ->
                 Src = filename:join(SrcDir, Hdr),

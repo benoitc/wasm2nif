@@ -19,7 +19,7 @@ each map under `{wasm2nif, [...]}` in `rebar.config`.
 | `build_so` | boolean | `true` | Compile the generated C files into a `.so`. Set `false` to emit C and Erlang only. |
 | `build_beam` | boolean | `false` | Compile the generated `.erl` into a `.beam` file. |
 | `load` | boolean | `false` | Compile `.so` and `.beam`, then load the module into the current VM. |
-| `emit_headers` | boolean | `true` | Copy required runtime headers (`wasm2nif_rt.h`, `wasm2nif_simd.h`, `wasm2nif_wasi.h`) into `c_dir`. |
+| `emit_headers` | boolean | `true` | Copy required runtime headers (`wasm2nif_rt.h`, `wasm2nif_simd.h`, `wasm2nif_wasi.h`, `wasm2nif_fiber.h`) into `c_dir`. |
 | `shards` | `auto` or pos_integer | `auto` | Number of `.c` function shards for parallel compilation. |
 | `jobs` | pos_integer | online schedulers | Maximum parallel `cc -c` workers for sharded builds. |
 | `cc` | string | `$CC` or `"cc"` | C11 compiler executable. |
@@ -27,7 +27,10 @@ each map under `{wasm2nif, [...]}` in `rebar.config`.
 | `opt_level` | string | `"-O2"` | Optimization flag passed to `cc`. |
 | `cflags` | list of strings | `[]` | Extra flags passed to `cc`. |
 | `include_dirs` | list of paths | `[]` | Extra `-I` include directories passed to `cc`. |
-| `wasi` | `auto`, `true`, `false` | `auto` | Enable `wasm2nif_wasi.h`. `auto` enables it when the module imports `wasi_snapshot_preview1`. |
+| `wasi` | `auto`, `true`, `false` | `auto` | Enable `wasm2nif_wasi.h`. `auto` enables it when the module imports `wasi_snapshot_preview1`, unless `erlang_imports => all`. |
+| `fibers` | boolean | `false` | Enable `wasm2nif_fiber.h` and export `start_fiber/3,4`, `resume_fiber/3,4`, and `drop_fiber/2`. Automatically enabled when `erlang_imports` selects any import. |
+| `erlang_imports` | `none`, `all`, or `[{ModBin, NameBin}]` | `none` | Delegate imported functions to Erlang callbacks passed via `imports` in `new/1` or `restore/2`. C `host_imports` entries take precedence. Automatically enables `fibers`. |
+| `keep_custom_sections` | `[binary()]` | `[]` | Retain named WebAssembly custom sections in `custom_sections/0`. |
 | `host_headers` | list of paths | `[]` | Extra C headers `#include`d after `wasm2nif_rt.h`. |
 | `host_imports` | map | `#{}` | Map `#{{ModBin, NameBin} => CFuncName}` for custom imported functions. |
 | `host_init` | C identifier | `undefined` | Per-instance init hook `int fn(w2n_rt_t *, ErlNifEnv *, ERL_NIF_TERM)`. |
@@ -43,7 +46,7 @@ each map under `{wasm2nif, [...]}` in `rebar.config`.
 | Reason | Meaning |
 | --- | --- |
 | `{read_failed, Path, Posix}` | Could not read the `.wasm` file. |
-| `{invalid_option, cc_timeout, Bad}` | `cc_timeout` is neither a positive integer nor `infinity`. |
+| `{invalid_option, Key, Bad}` | A compile option (`cc_timeout`, `fibers`, `erlang_imports`, `keep_custom_sections`) has an invalid value. |
 | `{invalid_c_ident, Key, Bad}` | A C function name in `host_init`, `host_on_load`, `host_unload`, `host_ctl`, or `{host_import, {Mod, Name}}` is not a valid C identifier. |
 | `{unsupported, Reason}` | The `.wasm` module uses a feature outside WebAssembly 2.0 + SIMD128 or an unmapped import. |
 | `{cc_spawn_failed, CC, Reason}` | Could not execute the C compiler `CC`. |
@@ -64,6 +67,12 @@ Every generated module exports the following functions:
 | `call/3`, `call/4` | `{ok, [Val]}` or `{error, Err}` | Call an exported function by binary name (`call(Inst, Name, Args, Opts)`). |
 | `<export>/N`, `<export>/(N+1)` | `{ok, [Val]}` or `{error, Err}` | Direct typed wrapper for each safe-identifier export. The `(N+1)` arity takes `Opts`. |
 | `exports/0` | `#{binary() => {func, [Type], [Type]}}` | Metadata map of all exported functions. |
+| `sha256/0` | `<<_:256>>` | 32-byte SHA-256 hash of the compiled `.wasm` binary. |
+| `imports/0` | `[#{module := Bin, name := Bin, kind := Kind, ...}]` | Declared module imports (functions and imported linear memories). |
+| `custom_sections/0` | `[{NameBin, DataBin}]` | Custom sections retained by `keep_custom_sections`. |
+| `start_fiber/3`, `start_fiber/4` | `{ok, [Val]}`, `{suspended, Fid, Payload}`, or `{error, Err}` | Start a cooperative fiber on an export (`fibers => true` or `erlang_imports`). |
+| `resume_fiber/3`, `resume_fiber/4` | `{ok, [Val]}`, `{suspended, Fid, Payload}`, or `{error, Err}` | Resume a suspended fiber with `{ok, [Val]}` or `{trap, Msg}` (`fibers => true` or `erlang_imports`). |
+| `drop_fiber/2` | `ok` or `{error, Err}` | Discard a parked fiber and free its stack (`fibers => true` or `erlang_imports`). |
 | `get_global/2` | `{ok, Val}` or `{error, Err}` | Read an exported global by binary name. |
 | `read_memory/3`, `read_memory/4` | `{ok, binary()}` or `{error, Err}` | Read `Len` bytes at `Offset` from memory `0` (3-arity) or `MemIdx` (4-arity). |
 | `write_memory/3`, `write_memory/4` | `ok` or `{error, Err}` | Write iodata at `Offset` into memory `0` (3-arity) or `MemIdx` (4-arity). |
@@ -81,6 +90,10 @@ Every generated module exports the following functions:
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
 | `max_memory_pages` | non_neg_integer | `65536` | Hard cap on linear memory in 64 KiB pages (cannot exceed module max). |
+| `memory_pages` | non_neg_integer or `#{MemIdx => non_neg_integer}` | module min | Initial size in 64 KiB pages for imported linear memories (must satisfy module min/max and `max_memory_pages`). |
+| `imports` | `#{{ModBin, NameBin} => fun((Inst, Args) -> Res)}` | `#{}` | Required Erlang import callbacks when compiled with `erlang_imports`. Each callback returns `{ok, [Val]}`, `{suspend, Payload}`, or `{trap, Msg}`. |
+| `max_fibers` | pos_integer | `256` | Maximum concurrently live cooperative fibers per instance (when `fibers` is enabled). |
+| `fiber_stack_bytes` | pos_integer | `1048576` | Per-fiber demand-paged stack size in bytes (1 MiB default, clamped to 64 KiB..16 MiB). |
 | `max_call_depth` | non_neg_integer | `1024` | Maximum WebAssembly call nesting depth. |
 | `max_stack_bytes` | non_neg_integer | `262144` | C stack budget in bytes (256 KiB). |
 | `fuel` | non_neg_integer | unlimited | Fuel budget for the module's `start` function during `new/1`. |
@@ -135,18 +148,23 @@ ctx := #{}}}` (except WASI non-zero `proc_exit(Code)`, which returns
 | `trap` | `busy` | Concurrent call or `destroy/1` while the instance is already executing. |
 | `trap` | `destroyed` | Call on an instance after `destroy/1`. |
 | `trap` | `unknown_memory` | Memory index does not exist in this module. |
-| `trap` | `host_error` | Host import trapped with `W2N_TRAP_HOST_ERROR` (message from `w2n_set_host_err`). |
+| `trap` | `host_error` | Host import trapped with `W2N_TRAP_HOST_ERROR` (message from `w2n_set_host_err`) or an Erlang import returned `{trap, Msg}`. |
+| `trap` | `unexpected_suspend` | An Erlang import returned `{suspend, _}` during a plain `call/3,4` instead of `start_fiber/3,4`. |
 | `exhaustion` | `out_of_fuel` | Per-call or `start` fuel budget reached zero. |
 | `exhaustion` | `timeout` | Per-call or `start` wall-clock timeout expired. |
 | `exhaustion` | `call_stack_exhausted` | `max_call_depth` or `max_stack_bytes` exceeded. |
-| `exhaustion` | `memory_limit` | Initial memory or restored snapshot exceeds `max_memory_pages`. |
+| `exhaustion` | `memory_limit` | Initial memory, `memory_pages`, or restored snapshot exceeds bounds or `max_memory_pages`. |
+| `exhaustion` | `max_fibers` | `start_fiber` reached `max_fibers` or failed to allocate a fiber stack. |
 | `exhaustion` | `enomem` | Native memory allocation failed. |
 | `host` | `host_init_failed` | `host_init` returned non-zero (message from `w2n_set_host_err`). |
 | `host` | `wasi_init_failed` | WASI initialization failed (for example, missing preopen directory). |
 | `link` | `unknown_export` | Function name not exported by this module. |
 | `link` | `unknown_global` | Global name not exported by this module. |
+| `link` | `invalid_imports` | `imports` option passed to `new/1` or `restore/2` is not a map. |
+| `link` | `missing_import` | A required Erlang import callback is missing or is not a 2-arity function. |
 | `link` | `no_host_call` | `host_call/2` called without `rt->host_call` set. |
 | `link` | `no_host_ctl` | `host_ctl/1` called when `host_ctl` option was not configured. |
+| `invalid` | `unknown_fiber` | `resume_fiber` or `drop_fiber` passed an unknown or already completed fiber ID. |
 | `invalid` | `snapshot_module_mismatch` | Snapshot SHA-256 hash does not match this module. |
 | `malformed` | `invalid_snapshot` | Snapshot binary is truncated or malformed. |
 

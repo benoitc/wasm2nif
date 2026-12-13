@@ -120,6 +120,7 @@ typedef struct w2n_rt_s {
 
     /* Trap and exit state */
     jmp_buf jmp;
+    jmp_buf *jmp_ptr;
     w2n_trap_t trap;
     int32_t exit_code;
     char host_err[128];
@@ -141,12 +142,15 @@ typedef struct w2n_rt_s {
     w2n_table_t *tables;
     uint32_t n_tables;
 
-    /* Optional WASI / custom host state */
+    /* Optional WASI / custom host / cooperative fiber state */
     void *wasi;
     void (*wasi_dtor)(void *);
     void *host;
     void (*host_dtor)(void *);
     ERL_NIF_TERM (*host_call)(struct w2n_rt_s *rt, ErlNifEnv *env, ERL_NIF_TERM arg);
+    void *fibers;
+    void (*fibers_dtor)(void *);
+    void *active_fiber;
 
     /* Valid only during an active NIF invocation */
     ErlNifEnv *env;
@@ -168,13 +172,13 @@ static W2N_UNUSED void w2n_set_host_err(w2n_rt_t *rt, const char *msg) {
 
 static W2N_NORETURN W2N_NOINLINE W2N_UNUSED void w2n_trap(w2n_rt_t *rt, w2n_trap_t code) {
     rt->trap = code;
-    longjmp(rt->jmp, (int)code);
+    longjmp(rt->jmp_ptr ? *rt->jmp_ptr : rt->jmp, (int)code);
 }
 
 static W2N_NORETURN W2N_NOINLINE W2N_UNUSED void w2n_wasi_exit(w2n_rt_t *rt, int32_t code) {
     rt->exit_code = code;
     rt->trap = W2N_TRAP_WASI_EXIT;
-    longjmp(rt->jmp, (int)W2N_TRAP_WASI_EXIT);
+    longjmp(rt->jmp_ptr ? *rt->jmp_ptr : rt->jmp, (int)W2N_TRAP_WASI_EXIT);
 }
 
 static W2N_NOINLINE W2N_UNUSED void w2n_on_fuel_zero(w2n_rt_t *rt) {
@@ -360,6 +364,33 @@ static inline int w2n_mem_init(w2n_mem_t *m, uint32_t init_pages,
     m->pages = init_pages;
     m->cap_pages = init_pages;
     m->byte_len = (uint64_t)init_pages * W2N_PAGE_SIZE;
+    return 0;
+}
+
+static W2N_UNUSED int w2n_resolve_mem_pages(
+    ErlNifEnv *env, ERL_NIF_TERM opts, uint32_t idx,
+    uint32_t min_p, uint32_t max_p, uint32_t hard_max, uint32_t *out_init)
+{
+    uint32_t req = min_p;
+    ERL_NIF_TERM v;
+    if (enif_get_map_value(env, opts, enif_make_atom(env, "memory_pages"), &v)) {
+        unsigned int u = 0;
+        if (enif_get_uint(env, v, &u)) {
+            if (idx == 0) req = (uint32_t)u;
+        } else if (enif_is_map(env, v)) {
+            ERL_NIF_TERM mv;
+            if (enif_get_map_value(env, v, enif_make_uint(env, idx), &mv)) {
+                if (!enif_get_uint(env, mv, &u)) return -1;
+                req = (uint32_t)u;
+            }
+        } else {
+            return -1;
+        }
+    }
+    if (max_p > W2N_MAX_PAGES_32) max_p = W2N_MAX_PAGES_32;
+    if (hard_max == 0 || hard_max > W2N_MAX_PAGES_32) hard_max = W2N_MAX_PAGES_32;
+    if (req < min_p || req > max_p || req > hard_max) return -1;
+    *out_init = req;
     return 0;
 }
 

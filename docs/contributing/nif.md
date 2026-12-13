@@ -1,6 +1,6 @@
 # Changing the NIF runtime
 
-All native C code in `wasm2nif` lives in three self-contained headers under
+All native C code in `wasm2nif` lives in four self-contained headers under
 `priv/c_src/` and the C code emitted by `src/wasm2nif_c.erl`. A memory error
 or undefined behaviour here crashes the BEAM node rather than raising in one
 Erlang process. This page is for you if you are editing `priv/c_src/` or
@@ -14,7 +14,8 @@ preemption.
 | --- | --- |
 | `priv/c_src/wasm2nif_rt.h` | core C11 runtime: linear memory (`w2n_mem_ptr`, `w2n_mem_grow`, bulk ops), tables, UB-free integer/float arithmetic, `setjmp`/`longjmp` trap frame, `enif_monitor_process` cancellation, sliced `fuel` and `timeout`, C call-depth and stack-pointer guard, atomic `IDLE`/`BUSY`/`DESTROYED` instance guard, sparse 4 KiB snapshot/restore |
 | `priv/c_src/wasm2nif_simd.h` | portable C11 WebAssembly SIMD128 (`v128`) lane, shuffle, swizzle, integer, and IEEE-754 float helpers |
-| `priv/c_src/wasm2nif_wasi.h` | optional capability-scoped WASI Preview 1 shim: preopened directories, component-by-component `openat(..., O_NOFOLLOW | O_CLOEXEC)` path walk with `(st_dev, st_ino)` root checks, NUL-byte rejection, read-only `EROFS` enforcement, stdio capture, clocks, CSPRNG, and capability-denied `sock_*` stubs |
+| `priv/c_src/wasm2nif_wasi.h` | optional capability-scoped WASI Preview 1 shim: preopened directories, component-by-component `openat(..., O_NOFOLLOW | O_CLOEXEC)` path walk with `(st_dev, st_ino)` root checks (normalizing FreeBSD `EMLINK` and NetBSD `EFTYPE` to `ELOOP`), NUL-byte rejection, read-only `EROFS` enforcement, stdio capture, clocks, CSPRNG, and capability-denied `sock_*` stubs |
+| `priv/c_src/wasm2nif_fiber.h` | optional portable cooperative stackful fibers: `aarch64` and `x86_64` callee-saved register swap plus POSIX `ucontext` fallback, demand-paged `mmap` stacks with `PROT_NONE` guard pages, per-fiber `jmp_buf`, and AddressSanitizer fiber-switch hooks |
 | `src/wasm2nif_c.erl` | emits `<mod>.h`, `<mod>_sN.c` function shards, and `<mod>_nif.c` NIF entry points |
 
 ## How the C is built
@@ -49,7 +50,7 @@ UBSan needs no preloaded runtime on macOS and works directly:
 ```sh
 WASM2NIF_SANITIZE=undefined \
   UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
-  rebar3 ct --suite=test/wasm2nif_core_SUITE,test/wasm2nif_wasi_rebar_SUITE
+  rebar3 ct --suite=test/wasm2nif_core_SUITE,test/wasm2nif_wasi_rebar_SUITE,test/wasm2nif_fiber_SUITE
 ```
 
 On Linux with GCC, preload `libubsan.so` so the runtime is present before the
@@ -59,7 +60,7 @@ NIF is loaded via `dlopen`:
 WASM2NIF_SANITIZE=undefined \
   LD_PRELOAD="$(gcc -print-file-name=libubsan.so)" \
   UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
-  rebar3 ct --suite=test/wasm2nif_core_SUITE,test/wasm2nif_wasi_rebar_SUITE
+  rebar3 ct --suite=test/wasm2nif_core_SUITE,test/wasm2nif_wasi_rebar_SUITE,test/wasm2nif_fiber_SUITE
 ```
 
 ### AddressSanitizer (Linux)
@@ -71,7 +72,7 @@ which works on Linux via `LD_PRELOAD`:
 WASM2NIF_SANITIZE=address \
   LD_PRELOAD="$(gcc -print-file-name=libasan.so)" \
   ASAN_OPTIONS="detect_stack_use_after_return=1:detect_leaks=0:abort_on_error=1" \
-  rebar3 ct --suite=test/wasm2nif_core_SUITE,test/wasm2nif_wasi_rebar_SUITE
+  rebar3 ct --suite=test/wasm2nif_core_SUITE,test/wasm2nif_wasi_rebar_SUITE,test/wasm2nif_fiber_SUITE
 ```
 
 Two notes on those settings:

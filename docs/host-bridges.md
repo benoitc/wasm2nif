@@ -297,6 +297,57 @@ ok = counter_nif:destroy(I2),
 ok = counter_nif:destroy(I3).
 ```
 
+## Erlang host callbacks and cooperative fibers
+
+When you want to implement guest imports directly in Erlang instead of C, or
+multiplex several suspended guest executions inside one instance (for example,
+cooperative tasks or kernel-style context switching), compile with
+`erlang_imports` and/or `fibers => true`.
+
+`erlang_imports` accepts `none` (default), `all`, or a list of
+`{ModBin, NameBin}` pairs. You can combine `host_imports` and `erlang_imports`
+in the same module: any import mapped in `host_imports` runs in C on the dirty
+CPU scheduler, while imports selected by `erlang_imports` yield back to Erlang.
+When `erlang_imports` selects any import, `fibers` is enabled automatically.
+
+Pass the Erlang handlers as `imports => #{{ModBin, NameBin} => Fun}` to
+`new/1` or `restore/2`. Each handler is `fun(Inst, Args)` returning one of:
+
+- `{ok, [Val, ...]}` to resume the fiber immediately with those return values.
+- `{suspend, Payload}` to park the fiber and return `{suspended, Fid, Payload}`
+  to the caller of `start_fiber/3,4` or `resume_fiber/3,4`.
+- `{trap, Msg}` to abort the fiber with `{error, #{class := trap,
+  kind := host_error, msg := Bin}}`.
+
+```erlang
+{ok, _} = wasm2nif:compile({wat, Wat}, task_nif, #{
+    out_dir        => "_build/task",
+    load           => true,
+    erlang_imports => all
+}),
+
+{ok, Inst} = task_nif:new(#{
+    max_fibers        => 32,
+    fiber_stack_bytes => 262_144,
+    imports => #{
+        {<<"env">>, <<"yield">>} => fun(_Inst, [Tag]) ->
+            {suspend, {yielded, Tag}}
+        end
+    }
+}),
+
+{suspended, F1, {yielded, 1}} = task_nif:start_fiber(Inst, <<"run">>, [1]),
+{suspended, F2, {yielded, 2}} = task_nif:start_fiber(Inst, <<"run">>, [2]),
+{ok, [101]} = task_nif:resume_fiber(Inst, F1, {ok, [100]}),
+{ok, [202]} = task_nif:resume_fiber(Inst, F2, {ok, [200]}),
+ok = task_nif:destroy(Inst).
+```
+
+While a fiber is parked (`{suspended, Fid, Payload}`), the instance returns to
+`IDLE`, so the caller can read or write linear memory, inspect globals, or
+start and resume other fibers on the same instance. Call `drop_fiber(Inst, Fid)`
+to discard a parked fiber early; `destroy(Inst)` frees any remaining fibers.
+
 ## Rules for safe C host code
 
 Your C host header runs with full native privileges inside the BEAM process.

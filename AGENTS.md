@@ -38,8 +38,10 @@ Where things live:
   operations.
 - `priv/c_src/wasm2nif_wasi.h`: optional capability-scoped WASI Preview 1 shim
   (`openat(..., O_NOFOLLOW | O_CLOEXEC)` and `(st_dev, st_ino)` root checks).
+- `priv/c_src/wasm2nif_fiber.h`: optional portable cooperative stackful fiber
+  runtime (`aarch64`, `x86_64`, POSIX `ucontext` fallback, and ASan hooks).
 - `test/`: Common Test suites (`wasm2nif_core_SUITE`,
-  `wasm2nif_wasi_rebar_SUITE`, `wasm2nif_spec_SUITE`).
+  `wasm2nif_wasi_rebar_SUITE`, `wasm2nif_fiber_SUITE`, `wasm2nif_spec_SUITE`).
 - `bench/`: paired benchmark harnesses (`gap_bench.erl`,
   `real_guests_bench.erl`, `export_linux_bundle.erl`, `linux_verify.erl`,
   `run_linux.sh`) and sample C host shims under `bench/hosts/`.
@@ -72,7 +74,7 @@ UndefinedBehaviorSanitizer (macOS or Linux) and AddressSanitizer (Linux):
 ```sh
 WASM2NIF_SANITIZE=undefined \
   UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
-  rebar3 ct --suite=test/wasm2nif_core_SUITE,test/wasm2nif_wasi_rebar_SUITE
+  rebar3 ct --suite=test/wasm2nif_core_SUITE,test/wasm2nif_wasi_rebar_SUITE,test/wasm2nif_fiber_SUITE
 ```
 
 See [Changing the NIF runtime](docs/contributing/nif.md) for Linux ASan

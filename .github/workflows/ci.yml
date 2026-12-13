@@ -148,11 +148,11 @@ jobs:
         run: |
           export LD_PRELOAD="$(gcc -print-file-name=libasan.so)"
           export ASAN_OPTIONS=detect_stack_use_after_return=1:detect_leaks=0:abort_on_error=1
-          rebar3 ct --suite=test/wasm2nif_core_SUITE,test/wasm2nif_wasi_rebar_SUITE
+          rebar3 ct --suite=test/wasm2nif_core_SUITE,test/wasm2nif_wasi_rebar_SUITE,test/wasm2nif_fiber_SUITE
       - name: Run NIF tests under UndefinedBehaviorSanitizer
         env:
           WASM2NIF_SANITIZE: undefined
         run: |
           export LD_PRELOAD="$(gcc -print-file-name=libubsan.so)"
           export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
-          rebar3 ct --suite=test/wasm2nif_core_SUITE,test/wasm2nif_wasi_rebar_SUITE
+          rebar3 ct --suite=test/wasm2nif_core_SUITE,test/wasm2nif_wasi_rebar_SUITE,test/wasm2nif_fiber_SUITE

@@ -15,27 +15,42 @@ It exposes:
 - `read_memory/3,4`, `write_memory/3,4`, `memory_size/1,2`
 - `snapshot/1`, `restore/2`
 - `read_output/1`, `host_call/2`, `host_ctl/1`
+- `sha256/0`, `imports/0`, `custom_sections/0`
+- `start_fiber/3,4`, `resume_fiber/3,4`, `drop_fiber/2` (when `fibers => true`)
 """.
 
 -export([generate/3]).
 
 -define(RESERVED_NAMES, [
     <<"new">>, <<"destroy">>, <<"call">>, <<"exports">>,
+    <<"sha256">>, <<"imports">>, <<"custom_sections">>,
     <<"snapshot">>, <<"restore">>, <<"read_memory">>, <<"write_memory">>,
     <<"memory_size">>, <<"get_global">>, <<"module_info">>,
-    <<"init_nif">>, <<"parse_opts">>, <<"nif_new">>, <<"nif_destroy">>,
+    <<"init_nif">>, <<"beside_beam">>, <<"parse_opts">>,
+    <<"nif_new">>, <<"nif_destroy">>,
     <<"nif_call_idx">>, <<"nif_read_memory">>, <<"nif_write_memory">>,
     <<"nif_memory_size">>, <<"nif_get_global">>, <<"nif_snapshot">>,
     <<"nif_restore_into">>, <<"nif_restore_new">>,
     <<"read_output">>, <<"host_call">>, <<"host_ctl">>,
-    <<"nif_read_output">>, <<"nif_host_call">>, <<"nif_host_ctl">>
+    <<"nif_read_output">>, <<"nif_host_call">>, <<"nif_host_ctl">>,
+    <<"start_fiber">>, <<"resume_fiber">>, <<"drop_fiber">>,
+    <<"nif_start_fiber">>, <<"nif_resume_fiber">>, <<"nif_drop_fiber">>,
+    <<"fiber_loop">>, <<"parse_fiber_opts">>, <<"build_handlers">>,
+    <<"export_index">>, <<"to_host_err_bin">>, <<"unwrap_inst">>
 ]).
 
 -doc "Generate the Erlang source code for `ModName` given `ExportMeta`.".
 -spec generate(atom(), map(), map()) -> iodata().
-generate(ModName, #{funcs := FuncExports, globals := GlobalExports}, Opts) ->
+generate(ModName, #{funcs := FuncExports, globals := GlobalExports} = Meta, Opts) ->
     SoName = maps:get(so_name, Opts, atom_to_list(ModName)),
     NifLoadPath = maps:get(nif_load_path, Opts, auto),
+    Sha256 = maps:get(sha256, Meta, <<0:256>>),
+    ImportsMeta = maps:get(imports, Meta, []),
+    CustomSecs = maps:get(custom_sections, Meta, []),
+    UsesFibers = maps:get(uses_fibers, Meta, false),
+    ErlangImps = maps:get(erlang_imports, Meta, []),
+    NImpFuncs = maps:get(n_imp_funcs, Meta, 0),
+    HasErlImps = ErlangImps =/= [],
     SafeWrappers = collect_safe_wrappers(FuncExports),
 
     WrapperExports = [io_lib:format("~s/~b, ~s/~b", [A, N + 1, A, N + 2])
@@ -48,20 +63,31 @@ generate(ModName, #{funcs := FuncExports, globals := GlobalExports}, Opts) ->
     DirectStubs = [emit_direct_stub(E)
                    || #{direct_nif := true} = E <- FuncExports],
 
-    CallClauses = [emit_call_clause(E) || E <- FuncExports],
-    GlobalClauses = [emit_global_clause(G) || G <- GlobalExports],
-    WrapperFuns = [emit_wrapper_fun(W) || W <- SafeWrappers],
+    CallClauses = case HasErlImps of
+                      true -> "";
+                      false -> [emit_call_clause(E, UsesFibers) || E <- FuncExports]
+                  end,
+    GlobalClauses = [emit_global_clause(G, UsesFibers) || G <- GlobalExports],
+    WrapperFuns = [emit_wrapper_fun(W, UsesFibers, HasErlImps) || W <- SafeWrappers],
     ExportsMapEntries = [emit_exports_entry(E) || E <- FuncExports],
 
     DirectNifList = [io_lib:format("nif_e~b/~b", [EIdx, length(P) + 3])
                      || #{export_idx := EIdx, params := P, direct_nif := true} <- FuncExports],
+    FiberNifList = case UsesFibers of
+                       true -> ["nif_start_fiber/5", "nif_resume_fiber/6", "nif_drop_fiber/2"];
+                       false -> []
+                   end,
+    CallIdxNif = case HasErlImps of
+                     true -> [];
+                     false -> ["nif_call_idx/5"]
+                 end,
     AllNifs = [
-        "nif_new/1", "nif_destroy/1", "nif_call_idx/5",
+        "nif_new/1", "nif_destroy/1",
         "nif_read_memory/4", "nif_write_memory/4", "nif_memory_size/2",
         "nif_get_global/2", "nif_snapshot/1", "nif_restore_into/2",
         "nif_restore_new/2", "nif_read_output/1", "nif_host_call/2",
         "nif_host_ctl/1"
-        | DirectNifList
+        | CallIdxNif ++ FiberNifList ++ DirectNifList
     ],
 
     [
@@ -70,14 +96,85 @@ generate(ModName, #{funcs := FuncExports, globals := GlobalExports}, Opts) ->
         "-on_load(init_nif/0).\n",
         "-nifs([", lists:join(", ", AllNifs), "]).\n\n",
         "-export([new/0, new/1, destroy/1, call/3, call/4, exports/0]).\n",
+        "-export([sha256/0, imports/0, custom_sections/0]).\n",
         "-export([snapshot/1, restore/2]).\n",
         "-export([read_memory/3, read_memory/4, write_memory/3, write_memory/4]).\n",
         "-export([memory_size/1, memory_size/2, get_global/2]).\n",
         "-export([read_output/1, host_call/2, host_ctl/1]).\n",
+        case UsesFibers of
+            true -> "-export([start_fiber/3, start_fiber/4, resume_fiber/3, resume_fiber/4, drop_fiber/2]).\n";
+            false -> ""
+        end,
         WrapperExportAttr,
         "\n",
         emit_on_load(SoName, NifLoadPath),
         "\n",
+        emit_lifecycle_funs(UsesFibers, HasErlImps, NImpFuncs, ErlangImps),
+        io_lib:format("sha256() -> ~p.\n\n", [Sha256]),
+        io_lib:format("imports() -> ~p.\n\n", [ImportsMeta]),
+        io_lib:format("custom_sections() -> ~p.\n\n", [CustomSecs]),
+        "exports() ->\n    #{", lists:join(",\n      ", ExportsMapEntries), "}.\n\n",
+        emit_call_funs(UsesFibers, HasErlImps, CallClauses),
+        GlobalClauses,
+        case UsesFibers of
+            true ->
+                "get_global({w2n_inst, Ref, _}, Idx) when is_integer(Idx) ->\n"
+                "    nif_get_global(Ref, Idx);\n";
+            false ->
+                "get_global(Inst, Idx) when is_integer(Idx) ->\n"
+                "    nif_get_global(Inst, Idx);\n"
+        end,
+        "get_global(_Inst, _Name) ->\n",
+        "    {error, #{class => link, kind => unknown_global,\n",
+        "              msg => <<\"unknown global\">>, ctx => #{}}}.\n\n",
+        case UsesFibers of
+            true -> emit_fiber_funs(FuncExports);
+            false -> ""
+        end,
+        WrapperFuns,
+        case HasErlImps of
+            true -> "";
+            false ->
+                "parse_opts(Opts) when map_size(Opts) =:= 0 ->\n"
+                "    {infinity, 0};\n"
+                "parse_opts(Opts) when is_map(Opts) ->\n"
+                "    Fuel = maps:get(fuel, Opts, infinity),\n"
+                "    TimeoutUs = case maps:get(timeout, Opts, infinity) of\n"
+                "                    infinity -> 0;\n"
+                "                    Ms when is_integer(Ms), Ms > 0 -> Ms * 1000;\n"
+                "                    0 -> 1\n"
+                "                end,\n"
+                "    {Fuel, TimeoutUs}.\n\n"
+        end,
+        "%%% NIF stubs\n",
+        "nif_new(_Opts) -> erlang:nif_error(nif_not_loaded).\n",
+        "nif_destroy(_Inst) -> erlang:nif_error(nif_not_loaded).\n",
+        case HasErlImps of
+            true -> "";
+            false -> "nif_call_idx(_Inst, _Idx, _Args, _Fuel, _TimeoutUs) -> erlang:nif_error(nif_not_loaded).\n"
+        end,
+        "nif_read_memory(_Inst, _M, _Off, _Len) -> erlang:nif_error(nif_not_loaded).\n",
+        "nif_write_memory(_Inst, _M, _Off, _Data) -> erlang:nif_error(nif_not_loaded).\n",
+        "nif_memory_size(_Inst, _M) -> erlang:nif_error(nif_not_loaded).\n",
+        "nif_get_global(_Inst, _G) -> erlang:nif_error(nif_not_loaded).\n",
+        "nif_snapshot(_Inst) -> erlang:nif_error(nif_not_loaded).\n",
+        "nif_restore_into(_Inst, _Snap) -> erlang:nif_error(nif_not_loaded).\n",
+        "nif_restore_new(_Snap, _Opts) -> erlang:nif_error(nif_not_loaded).\n",
+        "nif_read_output(_Inst) -> erlang:nif_error(nif_not_loaded).\n",
+        "nif_host_call(_Inst, _Arg) -> erlang:nif_error(nif_not_loaded).\n",
+        "nif_host_ctl(_Arg) -> erlang:nif_error(nif_not_loaded).\n",
+        case UsesFibers of
+            true ->
+                "nif_start_fiber(_Inst, _Idx, _Args, _Fuel, _TimeoutUs) -> erlang:nif_error(nif_not_loaded).\n"
+                "nif_resume_fiber(_Inst, _Fid, _Status, _Val, _Fuel, _TimeoutUs) -> erlang:nif_error(nif_not_loaded).\n"
+                "nif_drop_fiber(_Inst, _Fid) -> erlang:nif_error(nif_not_loaded).\n";
+            false -> ""
+        end,
+        DirectStubs
+    ].
+
+emit_lifecycle_funs(false, _HasErlImps, _NImpFuncs, _ErlangImps) ->
+    [
         "new() -> nif_new(#{}).\n",
         "new(Opts) when is_map(Opts) -> nif_new(Opts).\n\n",
         "destroy(Inst) -> nif_destroy(Inst).\n\n",
@@ -94,48 +191,192 @@ generate(ModName, #{funcs := FuncExports, globals := GlobalExports}, Opts) ->
         "memory_size(Inst, MemIdx) -> nif_memory_size(Inst, MemIdx).\n\n",
         "read_output(Inst) -> nif_read_output(Inst).\n\n",
         "host_call(Inst, Arg) -> nif_host_call(Inst, Arg).\n\n",
+        "host_ctl(Arg) -> nif_host_ctl(Arg).\n\n"
+    ];
+emit_lifecycle_funs(true, _HasErlImps, NImpFuncs, ErlangImps) ->
+    [
+        "new() -> new(#{}).\n",
+        "new(Opts) when is_map(Opts) ->\n",
+        "    case build_handlers(maps:get(imports, Opts, #{})) of\n",
+        "        {ok, Handlers} ->\n",
+        "            case nif_new(maps:remove(imports, Opts)) of\n",
+        "                {ok, Ref} -> {ok, {w2n_inst, Ref, Handlers}};\n",
+        "                Err -> Err\n",
+        "            end;\n",
+        "        Err -> Err\n",
+        "    end.\n\n",
+        "destroy({w2n_inst, Ref, _}) -> nif_destroy(Ref).\n\n",
+        "snapshot({w2n_inst, Ref, _}) -> nif_snapshot(Ref).\n\n",
+        "restore({w2n_inst, Ref, _}, Snap) when is_binary(Snap) ->\n",
+        "    nif_restore_into(Ref, Snap);\n",
+        "restore(Snap, Opts) when is_binary(Snap), is_map(Opts) ->\n",
+        "    case build_handlers(maps:get(imports, Opts, #{})) of\n",
+        "        {ok, Handlers} ->\n",
+        "            case nif_restore_new(Snap, maps:remove(imports, Opts)) of\n",
+        "                {ok, Ref} -> {ok, {w2n_inst, Ref, Handlers}};\n",
+        "                Err -> Err\n",
+        "            end;\n",
+        "        Err -> Err\n",
+        "    end.\n\n",
+        "read_memory({w2n_inst, Ref, _}, Off, Len) -> nif_read_memory(Ref, 0, Off, Len).\n",
+        "read_memory({w2n_inst, Ref, _}, MemIdx, Off, Len) -> nif_read_memory(Ref, MemIdx, Off, Len).\n\n",
+        "write_memory({w2n_inst, Ref, _}, Off, Data) -> nif_write_memory(Ref, 0, Off, Data).\n",
+        "write_memory({w2n_inst, Ref, _}, MemIdx, Off, Data) -> nif_write_memory(Ref, MemIdx, Off, Data).\n\n",
+        "memory_size({w2n_inst, Ref, _}) -> nif_memory_size(Ref, 0).\n",
+        "memory_size({w2n_inst, Ref, _}, MemIdx) -> nif_memory_size(Ref, MemIdx).\n\n",
+        "read_output({w2n_inst, Ref, _}) -> nif_read_output(Ref).\n\n",
+        "host_call({w2n_inst, Ref, _}, Arg) -> nif_host_call(Ref, Arg).\n\n",
         "host_ctl(Arg) -> nif_host_ctl(Arg).\n\n",
-        "exports() ->\n    #{", lists:join(",\n      ", ExportsMapEntries), "}.\n\n",
+        emit_build_handlers(NImpFuncs, ErlangImps)
+    ].
+
+emit_build_handlers(_NImpFuncs, []) ->
+    "build_handlers(Map) when is_map(Map) -> {ok, {}};\n"
+    "build_handlers(_) ->\n"
+    "    {error, #{class => link, kind => invalid_imports,\n"
+    "              msg => <<\"imports option must be a map\">>, ctx => #{}}}.\n\n";
+emit_build_handlers(NImpFuncs, ErlangImps) ->
+    [
+        "build_handlers(Map) when is_map(Map) ->\n",
+        io_lib:format("    Req = ~p,\n", [ErlangImps]),
+        io_lib:format("    Init = erlang:make_tuple(~b, undefined),\n", [NImpFuncs]),
+        "    build_handlers_loop(Req, Map, Init);\n",
+        "build_handlers(_) ->\n",
+        "    {error, #{class => link, kind => invalid_imports,\n",
+        "              msg => <<\"imports option must be a map\">>, ctx => #{}}}.\n\n",
+        "build_handlers_loop([], _Map, Acc) ->\n",
+        "    {ok, Acc};\n",
+        "build_handlers_loop([{Idx, Mod, Name} | Rest], Map, Acc) ->\n",
+        "    case maps:find({Mod, Name}, Map) of\n",
+        "        {ok, Fun} when is_function(Fun, 2) ->\n",
+        "            build_handlers_loop(Rest, Map, setelement(Idx + 1, Acc, Fun));\n",
+        "        _ ->\n",
+        "            Msg = iolist_to_binary([<<\"missing or invalid erlang import \">>,\n",
+        "                                    Mod, <<\".\">>, Name]),\n",
+        "            {error, #{class => link, kind => missing_import,\n",
+        "                      msg => Msg, ctx => #{}}}\n",
+        "    end.\n\n"
+    ].
+
+emit_call_funs(true, true, _CallClauses) ->
+    [
+        "call(Inst, Name, Args) -> call(Inst, Name, Args, #{}).\n\n",
+        "call(Inst, Name, Args, Opts) ->\n",
+        "    case start_fiber(Inst, Name, Args, Opts) of\n",
+        "        {suspended, Fid, _Payload} ->\n",
+        "            _ = drop_fiber(Inst, Fid),\n",
+        "            {error, #{class => trap, kind => unexpected_suspend,\n",
+        "                      msg => <<\"host import suspended outside fiber call\">>,\n",
+        "                      ctx => #{}}};\n",
+        "        Other ->\n",
+        "            Other\n",
+        "    end.\n\n"
+    ];
+emit_call_funs(UsesFibers, false, CallClauses) ->
+    Unwrap = case UsesFibers of
+                 true -> "{w2n_inst, Ref, _}";
+                 false -> "Inst"
+             end,
+    RefVar = case UsesFibers of
+                 true -> "Ref";
+                 false -> "Inst"
+             end,
+    [
         "call(Inst, Name, Args) -> call(Inst, Name, Args, #{}).\n\n",
         CallClauses,
-        "call(Inst, Idx, Args, Opts) when is_integer(Idx), is_list(Args) ->\n",
+        io_lib:format("call(~s, Idx, Args, Opts) when is_integer(Idx), is_list(Args) ->\n", [Unwrap]),
         "    {Fuel, TimeoutUs} = parse_opts(Opts),\n",
-        "    nif_call_idx(Inst, Idx, Args, Fuel, TimeoutUs);\n",
+        io_lib:format("    nif_call_idx(~s, Idx, Args, Fuel, TimeoutUs);\n", [RefVar]),
         "call(_Inst, _Name, _Args, _Opts) ->\n",
         "    {error, #{class => link, kind => unknown_export,\n",
-        "              msg => <<\"unknown export\">>, ctx => #{}}}.\n\n",
-        GlobalClauses,
-        "get_global(Inst, Idx) when is_integer(Idx) ->\n",
-        "    nif_get_global(Inst, Idx);\n",
-        "get_global(_Inst, _Name) ->\n",
-        "    {error, #{class => link, kind => unknown_global,\n",
-        "              msg => <<\"unknown global\">>, ctx => #{}}}.\n\n",
-        WrapperFuns,
-        "parse_opts(Opts) when map_size(Opts) =:= 0 ->\n",
-        "    {infinity, 0};\n",
-        "parse_opts(Opts) when is_map(Opts) ->\n",
+        "              msg => <<\"unknown export\">>, ctx => #{}}}.\n\n"
+    ].
+
+emit_fiber_funs(FuncExports) ->
+    ExpClauses = [io_lib:format("export_index(~p) -> {ok, ~b};\n", [Name, EIdx])
+                  || #{export_idx := EIdx, name := Name} <- FuncExports],
+    [
+        "start_fiber(Inst, Name, Args) -> start_fiber(Inst, Name, Args, #{}).\n\n",
+        "start_fiber({w2n_inst, Ref, Handlers} = Inst, Name, Args, Opts) when is_list(Args), is_map(Opts) ->\n",
+        "    case export_index(Name) of\n",
+        "        {ok, EIdx} ->\n",
+        "            {Fuel, TimeoutUs, Deadline} = parse_fiber_opts(Opts),\n",
+        "            Res = nif_start_fiber(Ref, EIdx, Args, Fuel, TimeoutUs),\n",
+        "            fiber_loop(Inst, Ref, Handlers, Res, Fuel, Deadline);\n",
+        "        error ->\n",
+        "            {error, #{class => link, kind => unknown_export,\n",
+        "                      msg => <<\"unknown export\">>, ctx => #{}}}\n",
+        "    end.\n\n",
+        "resume_fiber(Inst, Fid, Res) -> resume_fiber(Inst, Fid, Res, #{}).\n\n",
+        "resume_fiber({w2n_inst, Ref, Handlers} = Inst, Fid, {ok, Vals}, Opts)\n",
+        "  when is_integer(Fid), is_list(Vals), is_map(Opts) ->\n",
+        "    {Fuel, TimeoutUs, Deadline} = parse_fiber_opts(Opts),\n",
+        "    Res = nif_resume_fiber(Ref, Fid, ok, Vals, Fuel, TimeoutUs),\n",
+        "    fiber_loop(Inst, Ref, Handlers, Res, Fuel, Deadline);\n",
+        "resume_fiber({w2n_inst, Ref, Handlers} = Inst, Fid, {trap, Msg}, Opts)\n",
+        "  when is_integer(Fid), is_map(Opts) ->\n",
+        "    {Fuel, TimeoutUs, Deadline} = parse_fiber_opts(Opts),\n",
+        "    Res = nif_resume_fiber(Ref, Fid, trap, to_host_err_bin(Msg), Fuel, TimeoutUs),\n",
+        "    fiber_loop(Inst, Ref, Handlers, Res, Fuel, Deadline).\n\n",
+        "drop_fiber({w2n_inst, Ref, _}, Fid) when is_integer(Fid) ->\n",
+        "    nif_drop_fiber(Ref, Fid).\n\n",
+        ExpClauses,
+        "export_index(Idx) when is_integer(Idx), Idx >= 0 -> {ok, Idx};\n",
+        "export_index(_) -> error.\n\n",
+        "parse_fiber_opts(Opts) when map_size(Opts) =:= 0 ->\n",
+        "    {infinity, 0, infinity};\n",
+        "parse_fiber_opts(Opts) when is_map(Opts) ->\n",
         "    Fuel = maps:get(fuel, Opts, infinity),\n",
-        "    TimeoutUs = case maps:get(timeout, Opts, infinity) of\n",
-        "                    infinity -> 0;\n",
-        "                    Ms when is_integer(Ms), Ms > 0 -> Ms * 1000;\n",
-        "                    0 -> 1\n",
-        "                end,\n",
-        "    {Fuel, TimeoutUs}.\n\n",
-        "%%% NIF stubs\n",
-        "nif_new(_Opts) -> erlang:nif_error(nif_not_loaded).\n",
-        "nif_destroy(_Inst) -> erlang:nif_error(nif_not_loaded).\n",
-        "nif_call_idx(_Inst, _Idx, _Args, _Fuel, _TimeoutUs) -> erlang:nif_error(nif_not_loaded).\n",
-        "nif_read_memory(_Inst, _M, _Off, _Len) -> erlang:nif_error(nif_not_loaded).\n",
-        "nif_write_memory(_Inst, _M, _Off, _Data) -> erlang:nif_error(nif_not_loaded).\n",
-        "nif_memory_size(_Inst, _M) -> erlang:nif_error(nif_not_loaded).\n",
-        "nif_get_global(_Inst, _G) -> erlang:nif_error(nif_not_loaded).\n",
-        "nif_snapshot(_Inst) -> erlang:nif_error(nif_not_loaded).\n",
-        "nif_restore_into(_Inst, _Snap) -> erlang:nif_error(nif_not_loaded).\n",
-        "nif_restore_new(_Snap, _Opts) -> erlang:nif_error(nif_not_loaded).\n",
-        "nif_read_output(_Inst) -> erlang:nif_error(nif_not_loaded).\n",
-        "nif_host_call(_Inst, _Arg) -> erlang:nif_error(nif_not_loaded).\n",
-        "nif_host_ctl(_Arg) -> erlang:nif_error(nif_not_loaded).\n",
-        DirectStubs
+        "    case maps:get(timeout, Opts, infinity) of\n",
+        "        infinity -> {Fuel, 0, infinity};\n",
+        "        Ms when is_integer(Ms), Ms > 0 ->\n",
+        "            Us = Ms * 1000,\n",
+        "            {Fuel, Us, erlang:monotonic_time(microsecond) + Us};\n",
+        "        0 ->\n",
+        "            {Fuel, 1, erlang:monotonic_time(microsecond) + 1}\n",
+        "    end.\n\n",
+        "fiber_loop(Inst, Ref, Handlers, {host_call, Fid, ImpIdx, Args}, Fuel, Deadline) ->\n",
+        "    Fun = element(ImpIdx + 1, Handlers),\n",
+        "    HostRes = try Fun(Inst, Args)\n",
+        "              catch\n",
+        "                  Class:Reason ->\n",
+        "                      {trap, iolist_to_binary(io_lib:format(\"~p:~p\", [Class, Reason]))}\n",
+        "              end,\n",
+        "    case HostRes of\n",
+        "        {suspend, Payload} ->\n",
+        "            {suspended, Fid, Payload};\n",
+        "        {ok, Vals} when is_list(Vals) ->\n",
+        "            case remaining_us(Deadline) of\n",
+        "                expired ->\n",
+        "                    _ = nif_drop_fiber(Ref, Fid),\n",
+        "                    {error, #{class => exhaustion, kind => timeout,\n",
+        "                              msg => <<\"execution timed out\">>, ctx => #{}}};\n",
+        "                RemUs ->\n",
+        "                    Next = nif_resume_fiber(Ref, Fid, ok, Vals, Fuel, RemUs),\n",
+        "                    fiber_loop(Inst, Ref, Handlers, Next, Fuel, Deadline)\n",
+        "            end;\n",
+        "        {trap, Msg} ->\n",
+        "            Next = nif_resume_fiber(Ref, Fid, trap, to_host_err_bin(Msg), Fuel, 0),\n",
+        "            fiber_loop(Inst, Ref, Handlers, Next, Fuel, Deadline);\n",
+        "        Other ->\n",
+        "            _ = nif_drop_fiber(Ref, Fid),\n",
+        "            {error, #{class => trap, kind => host_error,\n",
+        "                      msg => iolist_to_binary(io_lib:format(\"bad host return: ~p\", [Other])),\n",
+        "                      ctx => #{}}}\n",
+        "    end;\n",
+        "fiber_loop(_Inst, _Ref, _Handlers, Res, _Fuel, _Deadline) ->\n",
+        "    Res.\n\n",
+        "remaining_us(infinity) -> 0;\n",
+        "remaining_us(Deadline) ->\n",
+        "    case Deadline - erlang:monotonic_time(microsecond) of\n",
+        "        R when R > 0 -> R;\n",
+        "        _ -> expired\n",
+        "    end.\n\n",
+        "to_host_err_bin(B) when is_binary(B) -> B;\n",
+        "to_host_err_bin(L) when is_list(L) ->\n",
+        "    try iolist_to_binary(L) catch _:_ -> iolist_to_binary(io_lib:format(\"~p\", [L])) end;\n",
+        "to_host_err_bin(Other) ->\n",
+        "    iolist_to_binary(io_lib:format(\"~p\", [Other])).\n\n"
     ].
 
 emit_on_load(SoName, auto) ->
@@ -183,26 +424,37 @@ emit_direct_stub(#{export_idx := EIdx, params := P}) ->
     io_lib:format("nif_e~b(~s) -> erlang:nif_error(nif_not_loaded).\n",
                   [EIdx, Underscores]).
 
-emit_call_clause(#{export_idx := EIdx, name := Name, params := P, direct_nif := true}) ->
+emit_call_clause(#{export_idx := EIdx, name := Name, params := P, direct_nif := true}, UsesFibers) ->
     Vars = [io_lib:format("A~b", [I]) || I <- lists:seq(0, length(P) - 1)],
     ArgList = lists:join(", ", Vars),
+    {Pat, RefVar} = case UsesFibers of
+                        true -> {"{w2n_inst, Ref, _}", "Ref"};
+                        false -> {"Inst", "Inst"}
+                    end,
     CallArgs = case Vars of
-                   [] -> "Inst, Fuel, TimeoutUs";
-                   _ -> ["Inst, ", ArgList, ", Fuel, TimeoutUs"]
+                   [] -> [RefVar, ", Fuel, TimeoutUs"];
+                   _ -> [RefVar, ", ", ArgList, ", Fuel, TimeoutUs"]
                end,
     io_lib:format(
-        "call(Inst, ~p, [~s], Opts) ->\n"
+        "call(~s, ~p, [~s], Opts) ->\n"
         "    {Fuel, TimeoutUs} = parse_opts(Opts),\n"
         "    nif_e~b(~s);\n",
-        [Name, ArgList, EIdx, CallArgs]);
-emit_call_clause(#{export_idx := EIdx, name := Name, direct_nif := false}) ->
+        [Pat, Name, ArgList, EIdx, CallArgs]);
+emit_call_clause(#{export_idx := EIdx, name := Name, direct_nif := false}, UsesFibers) ->
+    {Pat, RefVar} = case UsesFibers of
+                        true -> {"{w2n_inst, Ref, _}", "Ref"};
+                        false -> {"Inst", "Inst"}
+                    end,
     io_lib:format(
-        "call(Inst, ~p, Args, Opts) when is_list(Args) ->\n"
+        "call(~s, ~p, Args, Opts) when is_list(Args) ->\n"
         "    {Fuel, TimeoutUs} = parse_opts(Opts),\n"
-        "    nif_call_idx(Inst, ~b, Args, Fuel, TimeoutUs);\n",
-        [Name, EIdx]).
+        "    nif_call_idx(~s, ~b, Args, Fuel, TimeoutUs);\n",
+        [Pat, Name, RefVar, EIdx]).
 
-emit_global_clause(#{name := Name, global_idx := GIdx}) ->
+emit_global_clause(#{name := Name, global_idx := GIdx}, true) ->
+    io_lib:format("get_global({w2n_inst, Ref, _}, ~p) -> nif_get_global(Ref, ~b);\n",
+                  [Name, GIdx]);
+emit_global_clause(#{name := Name, global_idx := GIdx}, false) ->
     io_lib:format("get_global(Inst, ~p) -> nif_get_global(Inst, ~b);\n",
                   [Name, GIdx]).
 
@@ -269,26 +521,7 @@ is_erlang_keyword(S) ->
         "try", "when", "xor"
     ]).
 
-emit_wrapper_fun(#{atom_str := A, arity := N, export_idx := EIdx, direct_nif := true}) ->
-    Vars = [io_lib:format("A~b", [I]) || I <- lists:seq(0, N - 1)],
-    ParamList = case Vars of
-                    [] -> "Inst";
-                    _ -> ["Inst, ", lists:join(", ", Vars)]
-                end,
-    CallDefault = case Vars of
-                      [] -> "Inst, infinity, 0";
-                      _ -> ["Inst, ", lists:join(", ", Vars), ", infinity, 0"]
-                  end,
-    CallOpts = case Vars of
-                   [] -> "Inst, Fuel, TimeoutUs";
-                   _ -> ["Inst, ", lists:join(", ", Vars), ", Fuel, TimeoutUs"]
-               end,
-    [
-        io_lib:format("~s(~s) ->\n    nif_e~b(~s).\n", [A, ParamList, EIdx, CallDefault]),
-        io_lib:format("~s(~s, Opts) ->\n    {Fuel, TimeoutUs} = parse_opts(Opts),\n    nif_e~b(~s).\n\n",
-                      [A, ParamList, EIdx, CallOpts])
-    ];
-emit_wrapper_fun(#{atom_str := A, arity := N, export_idx := EIdx, direct_nif := false}) ->
+emit_wrapper_fun(#{atom_str := A, arity := N, export_idx := EIdx}, _UsesFibers, true) ->
     Vars = [io_lib:format("A~b", [I]) || I <- lists:seq(0, N - 1)],
     ParamList = case Vars of
                     [] -> "Inst";
@@ -296,8 +529,48 @@ emit_wrapper_fun(#{atom_str := A, arity := N, export_idx := EIdx, direct_nif := 
                 end,
     ArgsList = ["[", lists:join(", ", Vars), "]"],
     [
-        io_lib:format("~s(~s) ->\n    nif_call_idx(Inst, ~b, ~s, infinity, 0).\n",
+        io_lib:format("~s(~s) ->\n    call(Inst, ~b, ~s, #{}).\n",
                       [A, ParamList, EIdx, ArgsList]),
-        io_lib:format("~s(~s, Opts) ->\n    {Fuel, TimeoutUs} = parse_opts(Opts),\n    nif_call_idx(Inst, ~b, ~s, Fuel, TimeoutUs).\n\n",
+        io_lib:format("~s(~s, Opts) ->\n    call(Inst, ~b, ~s, Opts).\n\n",
                       [A, ParamList, EIdx, ArgsList])
+    ];
+emit_wrapper_fun(#{atom_str := A, arity := N, export_idx := EIdx, direct_nif := true}, UsesFibers, false) ->
+    Vars = [io_lib:format("A~b", [I]) || I <- lists:seq(0, N - 1)],
+    {Pat, RefVar} = case UsesFibers of
+                        true -> {"{w2n_inst, Ref, _}", "Ref"};
+                        false -> {"Inst", "Inst"}
+                    end,
+    ParamList = case Vars of
+                    [] -> Pat;
+                    _ -> [Pat, ", ", lists:join(", ", Vars)]
+                end,
+    CallDefault = case Vars of
+                      [] -> [RefVar, ", infinity, 0"];
+                      _ -> [RefVar, ", ", lists:join(", ", Vars), ", infinity, 0"]
+                  end,
+    CallOpts = case Vars of
+                   [] -> [RefVar, ", Fuel, TimeoutUs"];
+                   _ -> [RefVar, ", ", lists:join(", ", Vars), ", Fuel, TimeoutUs"]
+               end,
+    [
+        io_lib:format("~s(~s) ->\n    nif_e~b(~s).\n", [A, ParamList, EIdx, CallDefault]),
+        io_lib:format("~s(~s, Opts) ->\n    {Fuel, TimeoutUs} = parse_opts(Opts),\n    nif_e~b(~s).\n\n",
+                      [A, ParamList, EIdx, CallOpts])
+    ];
+emit_wrapper_fun(#{atom_str := A, arity := N, export_idx := EIdx, direct_nif := false}, UsesFibers, false) ->
+    Vars = [io_lib:format("A~b", [I]) || I <- lists:seq(0, N - 1)],
+    {Pat, RefVar} = case UsesFibers of
+                        true -> {"{w2n_inst, Ref, _}", "Ref"};
+                        false -> {"Inst", "Inst"}
+                    end,
+    ParamList = case Vars of
+                    [] -> Pat;
+                    _ -> [Pat, ", ", lists:join(", ", Vars)]
+                end,
+    ArgsList = ["[", lists:join(", ", Vars), "]"],
+    [
+        io_lib:format("~s(~s) ->\n    nif_call_idx(~s, ~b, ~s, infinity, 0).\n",
+                      [A, ParamList, RefVar, EIdx, ArgsList]),
+        io_lib:format("~s(~s, Opts) ->\n    {Fuel, TimeoutUs} = parse_opts(Opts),\n    nif_call_idx(~s, ~b, ~s, Fuel, TimeoutUs).\n\n",
+                      [A, ParamList, RefVar, EIdx, ArgsList])
     ].
