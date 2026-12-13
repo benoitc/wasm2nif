@@ -96,7 +96,7 @@ must stay responsive even when a guest enters an infinite loop, and
 cancellation is turned off:
 
 ```sh
-rebar3 ct --suite=test/wasm2nif_core_SUITE --case=preemption_and_cancel_gate
+rebar3 ct --suite=test/wasm2nif_core_SUITE --case=preemption_and_instant_kill
 ```
 
 Never weaken or remove the negative control.

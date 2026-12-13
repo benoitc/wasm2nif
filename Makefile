@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Benoit Chesneau.
+# SPDX-License-Identifier: Apache-2.0
+
 .PHONY: all compile check typography lint xref dialyzer ct test clean
 
 all: compile

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 Benoit Chesneau.
+# SPDX-License-Identifier: Apache-2.0
 # Check the locked dependencies for known vulnerabilities and retired releases.
 #
 #   scripts/audit-deps.sh                     # every package in rebar.lock

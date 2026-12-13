@@ -170,6 +170,10 @@ hash and `audit.yml` checks the exact locked dependency versions.
   in `rebar.config` with a one-line reason explaining why it is needed.
 - **Every Erlang module opens with a `-moduledoc`** saying what it is and what
   it owns.
+- **Copyright headers:** every source, header, test, benchmark, script,
+  Makefile, and workflow file opens with `Copyright (c) 2026 Benoit Chesneau.`
+  and `SPDX-License-Identifier: Apache-2.0`. `scripts/check-typography.sh`
+  enforces this.
 - **C code follows the headers around it:** strict C11, static inline helpers
   prefixed with `w2n_`, explicit widths (`uint32_t`, `uint64_t`, `int32_t`,
   `int64_t`), unsigned arithmetic for wraparound semantics, and zero compiler

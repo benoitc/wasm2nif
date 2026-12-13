@@ -130,6 +130,9 @@ and "Commit and open a pull request". The ones to check before every commit:
     typographic smart quotes in code, docs, or messages. Use plain ASCII
     punctuation.
   - Every Erlang module opens with a `-moduledoc`.
+  - Every source, header, test, benchmark, script, Makefile, and workflow file
+    carries the `Copyright (c) 2026 Benoit Chesneau.` and
+    `SPDX-License-Identifier: Apache-2.0` header.
   - Label every fenced code block in Markdown and module docs with its
     language.
   - Documentation is plain English, second-person, and task-oriented.

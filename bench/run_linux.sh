@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Copyright (c) 2026 Benoit Chesneau.
+# SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 
 ROOT="${1:-/tmp/w2n_lab0}"

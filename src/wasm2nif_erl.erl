@@ -1,3 +1,6 @@
+%% Copyright (c) 2026 Benoit Chesneau.
+%% SPDX-License-Identifier: Apache-2.0
+
 -module(wasm2nif_erl).
 -moduledoc """
 Emits the self-contained Erlang wrapper module for a compiled Wasm NIF.

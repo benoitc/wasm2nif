@@ -1,3 +1,6 @@
+%% Copyright (c) 2026 Benoit Chesneau.
+%% SPDX-License-Identifier: Apache-2.0
+
 -module(wasm2nif_rebar).
 -moduledoc """
 Rebar3 build plugin and SHA-256 cached builder (`rebar3 wasm2nif`).

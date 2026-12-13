@@ -1,3 +1,6 @@
+/* Copyright (c) 2026 Benoit Chesneau.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 /* worker_host.h - Pluggable C11 host for erlang_wasm worker reactors
  * (qjs_reactor.wasm, lua_reactor.wasm, py_reactor.wasm).
  *

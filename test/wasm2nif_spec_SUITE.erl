@@ -1,3 +1,6 @@
+%% Copyright (c) 2026 Benoit Chesneau.
+%% SPDX-License-Identifier: Apache-2.0
+
 -module(wasm2nif_spec_SUITE).
 -moduledoc """
 Differential conformance test suite against the official WebAssembly 2.0

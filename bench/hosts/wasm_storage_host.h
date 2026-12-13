@@ -1,3 +1,6 @@
+/* Copyright (c) 2026 Benoit Chesneau.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 /* wasm_storage_host.h - Portable POSIX C11 host for wasm_storage SQLite guest.
  *
  * Implements the 11 wasm_storage.* and wsg.* imports directly over POSIX

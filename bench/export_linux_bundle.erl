@@ -1,3 +1,6 @@
+%% Copyright (c) 2026 Benoit Chesneau.
+%% SPDX-License-Identifier: Apache-2.0
+
 -module(export_linux_bundle).
 -moduledoc """
 Exports a 100% self-contained C11 + Erlang verification and benchmark bundle

@@ -1,3 +1,6 @@
+%% Copyright (c) 2026 Benoit Chesneau.
+%% SPDX-License-Identifier: Apache-2.0
+
 -module(wasm2nif_c).
 -moduledoc """
 Pure-Erlang WebAssembly to portable C11 transpiler.

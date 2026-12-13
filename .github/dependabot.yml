@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Benoit Chesneau.
+# SPDX-License-Identifier: Apache-2.0
+
 # The actions CI runs are pinned by commit, so a moved tag cannot change what
 # runs. This keeps the pins current: each update is a pull request to review.
 version: 2

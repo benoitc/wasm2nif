@@ -1,3 +1,6 @@
+/* Copyright (c) 2026 Benoit Chesneau.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 /* wasm2nif_rt.h - Portable C11 runtime header for wasm2nif generated NIFs.
  *
  * Zero runtime dependency on erlang_wasm. Designed for -std=c11 -O2 -Wall

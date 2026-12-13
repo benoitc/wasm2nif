@@ -1,3 +1,6 @@
+%% Copyright (c) 2026 Benoit Chesneau.
+%% SPDX-License-Identifier: Apache-2.0
+
 -module(linux_verify).
 -moduledoc """
 Zero-dependency Linux x86-64 verification, preemption gate, and benchmark runner.

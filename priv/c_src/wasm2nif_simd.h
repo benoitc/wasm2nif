@@ -1,3 +1,6 @@
+/* Copyright (c) 2026 Benoit Chesneau.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 /* wasm2nif_simd.h - Portable C11 Wasm 2.0 SIMD128 helpers for wasm2nif.
  * Included only by modules that use v128 instructions. Zero UB under UBSan.
  */

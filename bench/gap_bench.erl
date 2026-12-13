@@ -1,3 +1,6 @@
+%% Copyright (c) 2026 Benoit Chesneau.
+%% SPDX-License-Identifier: Apache-2.0
+
 -module(gap_bench).
 -moduledoc """
 Head-to-head benchmark of all 9 `gap.erl` kernels across:
