@@ -2,7 +2,7 @@
 
 Build-time WebAssembly to portable C11 BEAM NIF compiler.
 
-`wasm2nif` is a companion tool to [`erlang_wasm`](https://github.com/benoitc/erlang_wasm) for **fixed, build-time `.wasm` guests** bundled inside Erlang applications (such as SQLite in `wasm_storage`, QuickJS, Lua, CPython, or Rust/C/Zig/TinyGo codecs and parsers).
+`wasm2nif` is a companion tool to [`erlang_wasm`](https://github.com/benoitc/erlang_wasm) for **fixed, build-time `.wasm` guests** bundled inside Erlang applications (such as SQLite, QuickJS, Lua, CPython, or Rust/C/Zig/TinyGo codecs and parsers).
 
 - **Build-time decoding & validation in pure Erlang:** uses `erlang_wasm` (`wasm_decode`, `wasm_validate`) at build time only.
 - **Zero runtime dependency:** the emitted Erlang module and `.so` NIF have **zero runtime dependency on `erlang_wasm` or `wasm2nif`**.
@@ -23,8 +23,8 @@ Dynamic or untrusted `.wasm` bytes uploaded at runtime remain in `erlang_wasm`.
   - [Bundle a C or Rust library](docs/examples/c-or-rust-library.md): compile a
     C or Rust codec to `.wasm`, pass binaries through linear memory, and stop
     runaway calls.
-  - [Run SQLite in a NIF](docs/examples/sqlite.md): compile `wasm_sqlite.wasm`
-    with a capability-scoped POSIX storage host (`bench/hosts/wasm_storage_host.h`).
+  - [Run SQLite in a NIF](docs/examples/sqlite.md): compile upstream SQLite to
+    WASI, bundle it as a NIF, and run SQL queries inside a sandboxed directory.
   - [Run JavaScript and Python](docs/examples/javascript-and-python.md): run
     QuickJS over WASI, use snapshots for microsecond reactor resets, and build
     a sharded CPython NIF.
@@ -85,18 +85,13 @@ Add `wasm2nif` as a plugin in `rebar.config`. Builds are cached by SHA-256 of th
 ]}.
 
 {wasm2nif, [
-    #{wasm    => "priv/wasm_sqlite.wasm",
-      module  => wasm_sqlite_nif,
+    #{wasm    => "priv/sqlite_guest.wasm",
+      module  => my_sqlite_nif,
       out_dir => "src",
       c_dir   => "_build/wasm2nif/sqlite",
       so_dir  => "priv",
       shards  => 8,
-      host_headers => ["c_src/wasm_storage_host.h"],
-      host_init    => "w2n_ws_init",
-      host_imports => #{
-          {<<"wasm_storage">>, <<"open">>} => "w2n_ws_open"
-          %% ...
-      }}
+      wasi    => auto}
 ]}.
 
 {provider_hooks, [
