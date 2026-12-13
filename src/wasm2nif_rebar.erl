@@ -14,7 +14,7 @@ architecture, so unchanged `.wasm` guests skip recompilation completely.
 Usage in an application's `rebar.config`:
 
 ```erlang
-{plugins, [{wasm2nif, "~> 0.1.0"}]}.
+{plugins, [{wasm2nif, "~> 0.2.0"}]}.
 
 {wasm2nif, [
     #{wasm => "priv/guest.wasm",

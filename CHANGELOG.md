@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.2.0
+
+- **Module-level pluggable C host lifecycle hooks.** Added optional
+  `host_on_load`, `host_unload`, and `host_ctl` compile options wired into
+  `w2n_on_load`, `ERL_NIF_INIT` unload, and `Mod:host_ctl/1` (returning
+  `{error, #{class := link, kind := no_host_ctl}}` when unconfigured). Pluggable
+  hosts can register shared `ErlNifResourceType` handles on NIF load, manage
+  them from Erlang without holding a guest instance, and clean up module
+  `priv_data` on unload. Included all three options in `wasm2nif_rebar`
+  SHA-256 build cache keys.
+- **Distinct host and WASI initialization errors.** Added `w2n_set_host_err/2`
+  and `w2n_alloc_state_error/3` in `priv/c_src/wasm2nif_rt.h` so `wasi_init`
+  and `host_init` failures return `{error, #{class := host, kind :=
+  wasi_init_failed | host_init_failed, msg := ...}}` using `rt->host_err`
+  instead of reporting `memory_limit`.
+- **Safe early-failure cleanup and C identifier validation.** Zero-initialized
+  `w2n_inst_t` at the start of `w2n_inst_alloc_state` so early allocation
+  failures cannot free uninitialized pointers in `w2n_inst_dtor`, and validated
+  C identifiers at compile time for `host_init`, `host_on_load`, `host_unload`,
+  `host_ctl`, and `host_imports` (`{error, {invalid_c_ident, Key, Bad}}`).
+- **User documentation, concrete examples, and ExDoc support.** Added
+  `docs/getting-started.md`, `docs/host-bridges.md`, `docs/reference.md`, and
+  concrete guides under `docs/examples/` (`c-or-rust-library.md`, `sqlite.md`,
+  `javascript-and-python.md`), configured `rebar3_ex_doc` and `make doc`, and
+  included `docs` in the Hex package file list.
+
 ## 0.1.0
 
 Initial release of `wasm2nif`, a build-time WebAssembly 2.0 + SIMD128 to

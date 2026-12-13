@@ -81,7 +81,7 @@ Add `wasm2nif` as a plugin in `rebar.config`. Builds are cached by SHA-256 of th
 
 ```erlang
 {plugins, [
-    {wasm2nif, "~> 0.1.0"}
+    {wasm2nif, "~> 0.2.0"}
 ]}.
 
 {wasm2nif, [
