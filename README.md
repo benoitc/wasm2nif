@@ -149,7 +149,10 @@ See [BENCHMARKS.md](BENCHMARKS.md) for head-to-head paired benchmark results acr
 - [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md): contributor rules, typography and style checks, local verification commands, and pull request guidelines.
 - [Changing the NIF runtime](docs/contributing/nif.md): C11 runtime layout, sanitizer runs (UBSan and Linux ASan), and the `+S 1:1` preemption gate.
 - [Measuring](docs/contributing/measuring.md): paired interleaved benchmarking protocol.
+- [CHANGELOG.md](CHANGELOG.md): release history.
 
 ## License
 
-Apache-2.0.
+Copyright (c) 2026 Benoit Chesneau.
+
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).

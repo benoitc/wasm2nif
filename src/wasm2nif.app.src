@@ -1,3 +1,6 @@
+%% Copyright (c) 2026 Benoit Chesneau.
+%% SPDX-License-Identifier: Apache-2.0
+
 {application, wasm2nif, [
     {description, "Build-time WebAssembly to C11 BEAM NIF compiler"},
     {vsn, "0.1.0"},
@@ -7,5 +10,6 @@
     {modules, []},
     {licenses, ["Apache-2.0"]},
     {links, [{"GitHub", "https://github.com/benoitc/wasm2nif"}]},
-    {files, ["src", "priv/c_src", "rebar.config", "README.md", "LICENSE"]}
+    {files, ["src", "priv/c_src", "rebar.config", "README.md",
+             "CHANGELOG.md", "LICENSE", "SECURITY.md"]}
 ]}.
