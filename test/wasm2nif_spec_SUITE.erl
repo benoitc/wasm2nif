@@ -468,7 +468,7 @@ cleanup_st(#{cur := Cur, named := Named}) ->
 
 find_testsuite_dir() ->
     Cands = [os:getenv("WASM_TESTSUITE"),
-             "/Users/benoitc/Projects/erlang_wasm/testsuite",
+             "testsuite",
              "../erlang_wasm/testsuite"],
     find_first_dir(Cands).
 

@@ -458,7 +458,7 @@ emit_common_header(#mi{} = MI) ->
 
 emit_mv_structs(Sigs) ->
     lists:map(
-        fun({Id, _P, R}) when length(R) > 1 ->
+        fun({Id, _P, [_, _ | _] = R}) ->
                 Fields = [io_lib:format("    ~s r~b;\n", [c_type(T), I])
                           || {I, T} <- lists:enumerate(0, R)],
                 [io_lib:format("typedef struct {\n", []),
@@ -482,8 +482,8 @@ emit_data_externs(#mi{datas = Datas, elems = Elems}) ->
              0 -> "";
              _ -> io_lib:format("extern const uint8_t w2n_data_~b[];\n", [I])
          end || {I, D} <- lists:enumerate(0, Datas)],
-        [case length(E#elem.init) of
-             0 -> "";
+        [case E#elem.init of
+             [] -> "";
              _ -> io_lib:format("extern const w2n_ref_t w2n_elem_~b[];\n", [I])
          end || {I, E} <- lists:enumerate(0, Elems)]
     ].

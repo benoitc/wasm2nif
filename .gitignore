@@ -1,6 +1,5 @@
 _build/
 _checkouts/
-rebar.lock
 erl_crash.dump
 *.beam
 *.o

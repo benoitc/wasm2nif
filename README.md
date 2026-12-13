@@ -103,7 +103,7 @@ All guest failures return structured error maps `{error, #{class := ..., kind :=
 
 1. **Dirty CPU scheduler:** guest invocations enter on `ERL_NIF_DIRTY_JOB_CPU_BOUND` threads so normal BEAM schedulers stay unblocked.
 2. **Instant cancellation:** `enif_monitor_process` monitors the calling process for the duration of the call. Calling `exit(Pid, kill)` sets an atomic cancel flag sampled at every loop back-edge, function prologue, and every 4,096 straight-line statements, aborting infinite guest loops in microseconds without leaking dirty CPU threads.
-3. **Deterministic budgets:** `fuel` decrements at the same checkpoints; `timeout` slices fuel into 8,192-tick windows checked against `enif_monotonic_time(ERL_NIF_USEC)`.
+3. **Deterministic budgets:** `fuel` decrements at the same checkpoints; `timeout` slices fuel into 4,096-tick windows checked against `enif_monotonic_time(ERL_NIF_USEC)`.
 4. **C stack & recursion guard:** non-leaf prologues check both `depth_rem` and C stack pointer (`__builtin_frame_address(0)`) against `stack_budget`, trapping cleanly via `longjmp` without `SIGSEGV` handlers.
 5. **Race-free unshared instances:** atomic `IDLE <-> BUSY` CAS refuses concurrent re-entry with `{error, #{class := trap, kind := busy}}`.
 6. **WASI confinement:** no ambient filesystem access; every relative path is walked component-by-component with `openat(..., O_NOFOLLOW | O_CLOEXEC)` and `(st_dev, st_ino)` root checks on `..`.
@@ -142,6 +142,13 @@ WASM2NIF_SANITIZE=undefined UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
 ```
 
 See [BENCHMARKS.md](BENCHMARKS.md) for head-to-head paired benchmark results across macOS ARM64 (`mini01`) and Linux x86-64 (`lab01`) comparing `wasm2nif`, `erlang_wasm`, and `erlang-wasmtime`.
+
+## Security & Contributing
+
+- [Security model](docs/security.md) and [SECURITY.md](SECURITY.md): threat model, production limits checklist, and private vulnerability reporting.
+- [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md): contributor rules, typography and style checks, local verification commands, and pull request guidelines.
+- [Changing the NIF runtime](docs/contributing/nif.md): C11 runtime layout, sanitizer runs (UBSan and Linux ASan), and the `+S 1:1` preemption gate.
+- [Measuring](docs/contributing/measuring.md): paired interleaved benchmarking protocol.
 
 ## License
 
