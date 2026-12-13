@@ -62,6 +62,9 @@ Options:
 - `host_headers`: extra C header filenames/paths to `#include`
 - `host_imports`: `#{{ModBin, NameBin} => CFuncName}`
 - `host_init`: optional C init function name `int fn(w2n_rt_t *, ErlNifEnv *, ERL_NIF_TERM)`
+- `host_on_load`: optional C NIF load hook `int fn(ErlNifEnv *, void **, ERL_NIF_TERM)`
+- `host_unload`: optional C NIF unload hook `void fn(ErlNifEnv *, void *)`
+- `host_ctl`: optional module-level C control function `ERL_NIF_TERM fn(ErlNifEnv *, void *, ERL_NIF_TERM)` exposed as `Mod:host_ctl/1`
 - `emit_headers`: boolean (default `true`) copies runtime headers into `c_dir`
 """.
 -spec compile(binary() | {wat, binary()}, atom(), map()) ->

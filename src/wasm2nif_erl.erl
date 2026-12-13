@@ -26,8 +26,8 @@ It exposes:
     <<"nif_call_idx">>, <<"nif_read_memory">>, <<"nif_write_memory">>,
     <<"nif_memory_size">>, <<"nif_get_global">>, <<"nif_snapshot">>,
     <<"nif_restore_into">>, <<"nif_restore_new">>,
-    <<"read_output">>, <<"host_call">>,
-    <<"nif_read_output">>, <<"nif_host_call">>
+    <<"read_output">>, <<"host_call">>, <<"host_ctl">>,
+    <<"nif_read_output">>, <<"nif_host_call">>, <<"nif_host_ctl">>
 ]).
 
 -doc "Generate the Erlang source code for `ModName` given `ExportMeta`.".
@@ -58,7 +58,8 @@ generate(ModName, #{funcs := FuncExports, globals := GlobalExports}, Opts) ->
         "nif_new/1", "nif_destroy/1", "nif_call_idx/5",
         "nif_read_memory/4", "nif_write_memory/4", "nif_memory_size/2",
         "nif_get_global/2", "nif_snapshot/1", "nif_restore_into/2",
-        "nif_restore_new/2", "nif_read_output/1", "nif_host_call/2"
+        "nif_restore_new/2", "nif_read_output/1", "nif_host_call/2",
+        "nif_host_ctl/1"
         | DirectNifList
     ],
 
@@ -71,7 +72,7 @@ generate(ModName, #{funcs := FuncExports, globals := GlobalExports}, Opts) ->
         "-export([snapshot/1, restore/2]).\n",
         "-export([read_memory/3, read_memory/4, write_memory/3, write_memory/4]).\n",
         "-export([memory_size/1, memory_size/2, get_global/2]).\n",
-        "-export([read_output/1, host_call/2]).\n",
+        "-export([read_output/1, host_call/2, host_ctl/1]).\n",
         WrapperExportAttr,
         "\n",
         emit_on_load(SoName, NifLoadPath),
@@ -92,6 +93,7 @@ generate(ModName, #{funcs := FuncExports, globals := GlobalExports}, Opts) ->
         "memory_size(Inst, MemIdx) -> nif_memory_size(Inst, MemIdx).\n\n",
         "read_output(Inst) -> nif_read_output(Inst).\n\n",
         "host_call(Inst, Arg) -> nif_host_call(Inst, Arg).\n\n",
+        "host_ctl(Arg) -> nif_host_ctl(Arg).\n\n",
         "exports() ->\n    #{", lists:join(",\n      ", ExportsMapEntries), "}.\n\n",
         "call(Inst, Name, Args) -> call(Inst, Name, Args, #{}).\n\n",
         CallClauses,
@@ -131,6 +133,7 @@ generate(ModName, #{funcs := FuncExports, globals := GlobalExports}, Opts) ->
         "nif_restore_new(_Snap, _Opts) -> erlang:nif_error(nif_not_loaded).\n",
         "nif_read_output(_Inst) -> erlang:nif_error(nif_not_loaded).\n",
         "nif_host_call(_Inst, _Arg) -> erlang:nif_error(nif_not_loaded).\n",
+        "nif_host_ctl(_Arg) -> erlang:nif_error(nif_not_loaded).\n",
         DirectStubs
     ].
 

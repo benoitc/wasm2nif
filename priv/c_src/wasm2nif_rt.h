@@ -154,6 +154,18 @@ typedef struct w2n_rt_s {
 
 /* ------------------------------------------------------ traps & checkpoints */
 
+static W2N_UNUSED void w2n_set_host_err(w2n_rt_t *rt, const char *msg) {
+    if (!rt) return;
+    if (!msg || !msg[0]) {
+        rt->host_err[0] = '\0';
+        return;
+    }
+    size_t n = strlen(msg);
+    if (n >= sizeof(rt->host_err)) n = sizeof(rt->host_err) - 1;
+    memcpy(rt->host_err, msg, n);
+    rt->host_err[n] = '\0';
+}
+
 static W2N_NORETURN W2N_NOINLINE W2N_UNUSED void w2n_trap(w2n_rt_t *rt, w2n_trap_t code) {
     rt->trap = code;
     longjmp(rt->jmp, (int)code);
@@ -1071,6 +1083,25 @@ static inline ERL_NIF_TERM w2n_make_trap_error(ErlNifEnv *env, const w2n_rt_t *r
     default:
         return w2n_make_error_map(env, "trap", "trap", "trap");
     }
+}
+
+static W2N_UNUSED ERL_NIF_TERM w2n_alloc_state_error(
+    ErlNifEnv *env, const w2n_rt_t *rt, int rc)
+{
+    if (rc == -2) {
+        return w2n_make_error_map(
+            env, "host", "wasi_init_failed",
+            (rt && rt->host_err[0]) ? rt->host_err
+                                    : "wasi initialization failed");
+    }
+    if (rc == -3) {
+        return w2n_make_error_map(
+            env, "host", "host_init_failed",
+            (rt && rt->host_err[0]) ? rt->host_err
+                                    : "host initialization failed");
+    }
+    return w2n_make_error_map(env, "exhaustion", "memory_limit",
+                              "memory limit exceeded");
 }
 
 /* ------------------------------------------- sparse 4 KiB snapshot/restore */

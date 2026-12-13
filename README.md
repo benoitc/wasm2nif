@@ -94,6 +94,7 @@ Every compiled module exports:
 | `restore/2` | `restore(Inst, Snap)` resets an existing instance in place; `restore(Snap, Opts)` creates a fresh instance from the snapshot. |
 | `read_output/1` | Read captured WASI `{ok, #{stdout => Bin, stderr => Bin}}`. |
 | `host_call/2` | Optional generic bridge into a pluggable C host (`rt->host_call`). |
+| `host_ctl/1` | Optional module-level control bridge (`host_ctl`, paired with `host_on_load`/`host_unload`) for shared host resources without an instance. |
 
 All guest failures return structured error maps `{error, #{class := ..., kind := ..., msg := ..., ctx := ...}}` (never raising on traps, fuel exhaustion, timeouts, or out-of-bounds accesses). WASI `proc_exit(0)` returns `{ok, []}` and non-zero `proc_exit(Code)` returns `{error, {exit, Code}}`.
 

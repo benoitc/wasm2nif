@@ -174,6 +174,9 @@ cache_key(WasmBytes, BaseDir, Entry) ->
         maps:get(wasi, Entry, auto),
         maps:get(host_imports, Entry, #{}),
         maps:get(host_init, Entry, undefined),
+        maps:get(host_on_load, Entry, undefined),
+        maps:get(host_unload, Entry, undefined),
+        maps:get(host_ctl, Entry, undefined),
         os:getenv("WASM2NIF_SANITIZE", ""),
         erlang:system_info(version),
         erlang:system_info(system_architecture)

@@ -45,6 +45,9 @@ locals so `cc -O2` performs full register allocation and inlining.
     host_headers   :: [string()],
     host_imports   :: map(),
     host_init      :: undefined | string(),
+    host_on_load   :: undefined | string(),
+    host_unload    :: undefined | string(),
+    host_ctl       :: undefined | string(),
     shards         :: pos_integer(),
     linkage        :: string()           % "static " when 1 shard, "" when >1
 }).
@@ -90,7 +93,9 @@ generate(#module{} = Mod, ModNameAtom, Opts) ->
         do_generate(Mod, ModNameAtom, Opts)
     catch
         throw:{wasm2nif_unsupported, Reason} ->
-            {error, {unsupported, Reason}}
+            {error, {unsupported, Reason}};
+        throw:{wasm2nif_invalid_c_ident, Key, Bad} ->
+            {error, {invalid_c_ident, Key, Bad}}
     end.
 
 do_generate(Mod, ModNameAtom, Opts) ->
@@ -99,7 +104,11 @@ do_generate(Mod, ModNameAtom, Opts) ->
     Sha256 = maps:get(sha256, Opts, <<0:256>>),
     HostHeaders = maps:get(host_headers, Opts, []),
     HostImports = maps:get(host_imports, Opts, #{}),
-    HostInit = maps:get(host_init, Opts, undefined),
+    HostInit = validate_opt_c_ident(host_init, maps:get(host_init, Opts, undefined)),
+    HostOnLoad = validate_opt_c_ident(host_on_load, maps:get(host_on_load, Opts, undefined)),
+    HostUnload = validate_opt_c_ident(host_unload, maps:get(host_unload, Opts, undefined)),
+    HostCtl = validate_opt_c_ident(host_ctl, maps:get(host_ctl, Opts, undefined)),
+    validate_host_import_idents(HostImports),
 
     %% Extract function bodies once (avoiding repeated decoding).
     FuncBodies = [wasm_validate:body(F) || F <- Mod#module.funcs],
@@ -152,6 +161,9 @@ do_generate(Mod, ModNameAtom, Opts) ->
         host_headers = HostHeaders,
         host_imports = HostImports,
         host_init = HostInit,
+        host_on_load = HostOnLoad,
+        host_unload = HostUnload,
+        host_ctl = HostCtl,
         shards = Shards,
         linkage = Linkage
     },
@@ -171,6 +183,37 @@ do_generate(Mod, ModNameAtom, Opts) ->
            shards => Shards}}.
 
 %%% ----------------------------------------------------- module validation ---
+
+validate_opt_c_ident(_Key, undefined) ->
+    undefined;
+validate_opt_c_ident(Key, Name) ->
+    Str = to_c_str(Key, Name),
+    case is_valid_c_ident(Str) of
+        true -> Str;
+        false -> throw({wasm2nif_invalid_c_ident, Key, Name})
+    end.
+
+validate_host_import_idents(HostImports) ->
+    maps:foreach(
+        fun(ImpKey, FnName) ->
+                _ = validate_opt_c_ident({host_import, ImpKey}, FnName),
+                ok
+        end, HostImports).
+
+to_c_str(_Key, B) when is_binary(B) -> binary_to_list(B);
+to_c_str(_Key, A) when is_atom(A) -> atom_to_list(A);
+to_c_str(_Key, L) when is_list(L) -> L;
+to_c_str(Key, Bad) -> throw({wasm2nif_invalid_c_ident, Key, Bad}).
+
+is_valid_c_ident([C | Rest])
+  when (C >= $a andalso C =< $z) orelse (C >= $A andalso C =< $Z) orelse C =:= $_ ->
+    lists:all(
+        fun(X) ->
+                (X >= $a andalso X =< $z) orelse (X >= $A andalso X =< $Z) orelse
+                (X >= $0 andalso X =< $9) orelse X =:= $_
+        end, Rest);
+is_valid_c_ident(_) ->
+    false.
 
 check_supported_module(#module{imports = Imports, mems = Mems, tables = Tables}) ->
     lists:foreach(
@@ -1951,13 +1994,13 @@ emit_inst_lifecycle(#mi{mems = Mems, tables = Tables, datas = Datas,
 
     WasiInit = case UsesWasi of
                    true ->
-                       "    if (w2n_wasi_init(&inst->rt, env, opts) != 0) return -1;\n";
+                       "    if (w2n_wasi_init(&inst->rt, env, opts) != 0) return -2;\n";
                    false -> ""
                end,
     HostInitCode = case HostInit of
                        undefined -> "";
                        HFn ->
-                           io_lib:format("    if (~s(&inst->rt, env, opts) != 0) return -1;\n",
+                           io_lib:format("    if (~s(&inst->rt, env, opts) != 0) return -3;\n",
                                          [HFn])
                    end,
 
@@ -1994,6 +2037,7 @@ emit_inst_lifecycle(#mi{mems = Mems, tables = Tables, datas = Datas,
         "}\n\n",
         "static int w2n_inst_alloc_state(ErlNifEnv *env, w2n_inst_t *inst, ERL_NIF_TERM opts, uint32_t max_pages) {\n",
         "    (void)env; (void)opts; (void)max_pages;\n",
+        "    memset(inst, 0, sizeof(*inst));\n",
         "    if (w2n_rt_init(&inst->rt) != 0) return -1;\n",
         io_lib:format("    inst->rt.mems = inst->mems;\n    inst->rt.n_mems = ~bu;\n", [NMems]),
         io_lib:format("    inst->rt.tables = inst->tables;\n    inst->rt.n_tables = ~bu;\n", [NTables]),
@@ -2123,9 +2167,11 @@ emit_nif_layer(#mi{mod_name = ModName, datas = Datas, elems = Elems,
         "    w2n_parse_inst_opts(env, opts, &max_pages, &max_depth, &stack_bytes, &cancel_disabled, &fuel, &fuel_inf, &timeout_us);\n",
         "    w2n_inst_t *inst = (w2n_inst_t *)enif_alloc_resource(W2N_INST_RES, sizeof(w2n_inst_t));\n",
         "    if (!inst) return w2n_make_error_map(env, \"exhaustion\", \"enomem\", \"out of memory\");\n",
-        "    if (w2n_inst_alloc_state(env, inst, opts, max_pages) != 0) {\n",
+        "    int init_rc = w2n_inst_alloc_state(env, inst, opts, max_pages);\n",
+        "    if (init_rc != 0) {\n",
+        "        ERL_NIF_TERM err = w2n_alloc_state_error(env, &inst->rt, init_rc);\n",
         "        enif_release_resource(inst);\n",
-        "        return w2n_make_error_map(env, \"exhaustion\", \"memory_limit\", \"failed to initialize instance\");\n",
+        "        return err;\n",
         "    }\n",
         "    inst->rt.max_depth = max_depth;\n",
         "    inst->rt.stack_budget = stack_bytes;\n",
@@ -2289,9 +2335,11 @@ emit_nif_layer(#mi{mod_name = ModName, datas = Datas, elems = Elems,
         "    w2n_parse_inst_opts(env, opts, &max_pages, &max_depth, &stack_bytes, &cancel_disabled, &fuel, &fuel_inf, &timeout_us);\n",
         "    w2n_inst_t *inst = (w2n_inst_t *)enif_alloc_resource(W2N_INST_RES, sizeof(w2n_inst_t));\n",
         "    if (!inst) return w2n_make_error_map(env, \"exhaustion\", \"enomem\", \"out of memory\");\n",
-        "    if (w2n_inst_alloc_state(env, inst, opts, max_pages) != 0) {\n",
+        "    int init_rc = w2n_inst_alloc_state(env, inst, opts, max_pages);\n",
+        "    if (init_rc != 0) {\n",
+        "        ERL_NIF_TERM err = w2n_alloc_state_error(env, &inst->rt, init_rc);\n",
         "        enif_release_resource(inst);\n",
-        "        return w2n_make_error_map(env, \"exhaustion\", \"memory_limit\", \"failed to initialize instance\");\n",
+        "        return err;\n",
         "    }\n",
         "    inst->rt.max_depth = max_depth;\n",
         "    inst->rt.stack_budget = stack_bytes;\n",
@@ -2344,16 +2392,42 @@ emit_nif_layer(#mi{mod_name = ModName, datas = Datas, elems = Elems,
         "    return res;\n",
         "}\n\n",
 
+        "static ERL_NIF_TERM nif_host_ctl(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {\n",
+        "    (void)argc;\n",
+        case MI#mi.host_ctl of
+            undefined ->
+                "    (void)argv;\n"
+                "    return w2n_make_error_map(env, \"link\", \"no_host_ctl\", \"host_ctl not configured\");\n";
+            CtlFn ->
+                io_lib:format("    return ~s(env, enif_priv_data(env), argv[0]);\n", [CtlFn])
+        end,
+        "}\n\n",
+
         "static int w2n_on_load(ErlNifEnv *env, void **priv, ERL_NIF_TERM info) {\n",
-        "    (void)priv; (void)info;\n",
         "    ErlNifResourceTypeInit init;\n",
         "    memset(&init, 0, sizeof(init));\n",
         "    init.dtor = w2n_inst_dtor;\n",
         "    init.down = w2n_rt_down;\n",
         "    init.members = 2;\n",
         "    W2N_INST_RES = enif_open_resource_type_x(env, \"w2n_inst\", &init, ERL_NIF_RT_CREATE, NULL);\n",
-        "    return W2N_INST_RES ? 0 : -1;\n",
+        "    if (!W2N_INST_RES) return -1;\n",
+        case MI#mi.host_on_load of
+            undefined ->
+                "    (void)priv; (void)info;\n"
+                "    return 0;\n";
+            LoadFn ->
+                io_lib:format("    return ~s(env, priv, info);\n", [LoadFn])
+        end,
         "}\n\n",
+
+        case MI#mi.host_unload of
+            undefined -> "";
+            UnloadFn ->
+                io_lib:format(
+                    "static void w2n_on_unload(ErlNifEnv *env, void *priv) {\n"
+                    "    ~s(env, priv);\n"
+                    "}\n\n", [UnloadFn])
+        end,
 
         "static ErlNifFunc w2n_nif_funcs[] = {\n",
         "    {\"nif_new\", 1, nif_new, ERL_NIF_DIRTY_JOB_CPU_BOUND},\n",
@@ -2368,9 +2442,14 @@ emit_nif_layer(#mi{mod_name = ModName, datas = Datas, elems = Elems,
         "    {\"nif_restore_new\", 2, nif_restore_new, ERL_NIF_DIRTY_JOB_CPU_BOUND},\n",
         "    {\"nif_read_output\", 1, nif_read_output, 0},\n",
         "    {\"nif_host_call\", 2, nif_host_call, 0},\n",
+        "    {\"nif_host_ctl\", 1, nif_host_ctl, 0},\n",
         DirectEntries,
         "};\n\n",
-        io_lib:format("ERL_NIF_INIT(~s, w2n_nif_funcs, w2n_on_load, NULL, NULL, NULL)\n", [ModName])
+        io_lib:format("ERL_NIF_INIT(~s, w2n_nif_funcs, w2n_on_load, NULL, NULL, ~s)\n",
+                      [ModName, case MI#mi.host_unload of
+                                    undefined -> "NULL";
+                                    _ -> "w2n_on_unload"
+                                end])
     ].
 
 emit_common_nif_helpers() ->

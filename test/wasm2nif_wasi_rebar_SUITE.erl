@@ -230,6 +230,11 @@ wasi_security_confinement(Config) ->
     ?assertEqual({ok, [0]}, Mod:path_stat(I, 3, 0, 100, 6, 512)),
     ?assertEqual({ok, [0]}, Mod:readdir(I, 3, 1024, 512, 0, 232)),
 
+    %% 9. Invalid preopen directory reports wasi_init_failed (not memory_limit)
+    ?assertMatch(
+        {error, #{class := host, kind := wasi_init_failed}},
+        Mod:new(#{dirs => [{<<"/bad">>, filename:join(Sandbox, "missing_dir")}]})),
+
     ok = Mod:destroy(I).
 
 %%% ------------------------------ 3b. WASI invalid out-ptr FD leak guard ---
@@ -415,7 +420,16 @@ rebar_plugin_sha256_cache(Config) ->
     true = code:add_patha(EbinDir),
     {ok, I} = w2n_rebar_cached_mod:new(),
     ?assertEqual({ok, [100]}, w2n_rebar_cached_mod:f(I, 1)),
-    ok = w2n_rebar_cached_mod:destroy(I).
+    ok = w2n_rebar_cached_mod:destroy(I),
+
+    %% Host lifecycle options must affect cache_key/3.
+    KBase = wasm2nif_rebar:cache_key(Bytes1, Root, Entry),
+    ?assertNotEqual(KBase, wasm2nif_rebar:cache_key(Bytes1, Root,
+                                                    Entry#{host_on_load => "on_load_a"})),
+    ?assertNotEqual(KBase, wasm2nif_rebar:cache_key(Bytes1, Root,
+                                                    Entry#{host_unload => "on_unload_a"})),
+    ?assertNotEqual(KBase, wasm2nif_rebar:cache_key(Bytes1, Root,
+                                                    Entry#{host_ctl => "ctl_a"})).
 
 %%% ----------------------------------------------------------- helpers ---
 

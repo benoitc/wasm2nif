@@ -158,12 +158,13 @@ guest allocators then abort with `unreachable`.
    UndefinedBehaviorSanitizer on every change. Treat native NIFs accordingly
    when choosing between `wasm2nif` and `erlang_wasm`.
 2. **Pluggable C host headers are part of the trusted computing base.** Any C
-   function you supply via `host_headers`, `host_imports`, `host_init` or
-   `host_call` runs with full native privileges in the BEAM process. Always
-   validate guest pointers and lengths through `w2n_mem_ptr`, never assume a
-   guest buffer is NUL-terminated, never block indefinitely without checking
-   cancellation (`rt->cancel`), and test your host headers under ASan and
-   UBSan.
+   function you supply via `host_headers`, `host_imports`, `host_init`,
+   `host_on_load`, `host_unload`, `host_call` or `host_ctl` runs with full
+   native privileges in the BEAM process. Always validate guest pointers and
+   lengths through `w2n_mem_ptr`, never assume a guest buffer is
+   NUL-terminated, never perform blocking I/O in `host_call` or `host_ctl`
+   (both run on normal BEAM schedulers), check `rt->cancel` in long-running
+   host imports, and test your host headers under ASan and UBSan.
 3. **Dirty CPU scheduler pool saturation.** A single runaway call cannot block
    normal BEAM schedulers, and `exit(Pid, kill)` cancels it, but `N`
    simultaneous guest calls will occupy `N` dirty CPU threads (the pool size

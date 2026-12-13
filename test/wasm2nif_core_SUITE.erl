@@ -24,7 +24,8 @@ all() ->
      preemption_and_instant_kill,
      negative_kill_without_cancel,
      sharded_build_matches_single,
-     compiler_timeout_single_and_sharded].
+     compiler_timeout_single_and_sharded,
+     host_lifecycle_shared_resource_and_errors].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(wasm),
@@ -577,6 +578,179 @@ compiler_timeout_single_and_sharded(Config) ->
                      out_dir => SingleDir,
                      cc_timeout => 0
                  })).
+
+%%% ----------------------------- host_on_load / host_ctl / host_init errors ---
+
+host_lifecycle_shared_resource_and_errors(Config) ->
+    Dir = filename:join(?config(priv_dir, Config), "host_lifecycle"),
+    ok = filelib:ensure_path(Dir),
+
+    %% 1. C host header registering a shared ErlNifResourceType in host_on_load,
+    %%    exposing module-level host_ctl/1, freeing priv in host_unload, and
+    %%    reporting custom error messages via w2n_set_host_err in host_init.
+    HostHdr = filename:join(Dir, "test_box_host.h"),
+    HostCode = <<
+        "#ifndef TEST_BOX_HOST_H\n"
+        "#define TEST_BOX_HOST_H\n"
+        "#include \"wasm2nif_rt.h\"\n"
+        "typedef struct { int64_t val; } test_box_t;\n"
+        "typedef struct { ErlNifResourceType *box_res; } test_priv_t;\n"
+        "typedef struct { test_box_t *box; } test_inst_host_t;\n"
+        "static void test_box_dtor(ErlNifEnv *env, void *obj) { (void)env; (void)obj; }\n"
+        "static int test_on_load(ErlNifEnv *env, void **priv, ERL_NIF_TERM info) {\n"
+        "    (void)info;\n"
+        "    test_priv_t *p = (test_priv_t *)calloc(1, sizeof(test_priv_t));\n"
+        "    if (!p) return -1;\n"
+        "    p->box_res = enif_open_resource_type(env, NULL, \"test_shared_box\",\n"
+        "                                         test_box_dtor, ERL_NIF_RT_CREATE, NULL);\n"
+        "    if (!p->box_res) { free(p); return -1; }\n"
+        "    *priv = p;\n"
+        "    return 0;\n"
+        "}\n"
+        "static void test_on_unload(ErlNifEnv *env, void *priv) {\n"
+        "    (void)env;\n"
+        "    free(priv);\n"
+        "}\n"
+        "static ERL_NIF_TERM test_host_ctl(ErlNifEnv *env, void *priv, ERL_NIF_TERM arg) {\n"
+        "    test_priv_t *p = (test_priv_t *)priv;\n"
+        "    int arity; const ERL_NIF_TERM *el;\n"
+        "    if (!p || !enif_get_tuple(env, arg, &arity, &el) || arity != 2) return enif_make_badarg(env);\n"
+        "    char cmd[32];\n"
+        "    if (!enif_get_atom(env, el[0], cmd, sizeof(cmd), ERL_NIF_LATIN1)) return enif_make_badarg(env);\n"
+        "    if (strcmp(cmd, \"new_box\") == 0) {\n"
+        "        ErlNifSInt64 init_v = 0;\n"
+        "        if (!enif_get_int64(env, el[1], &init_v)) return enif_make_badarg(env);\n"
+        "        test_box_t *b = (test_box_t *)enif_alloc_resource(p->box_res, sizeof(test_box_t));\n"
+        "        if (!b) return enif_make_badarg(env);\n"
+        "        __atomic_store_n(&b->val, (int64_t)init_v, __ATOMIC_RELEASE);\n"
+        "        ERL_NIF_TERM term = enif_make_resource(env, b);\n"
+        "        enif_release_resource(b);\n"
+        "        return enif_make_tuple2(env, enif_make_atom(env, \"ok\"), term);\n"
+        "    }\n"
+        "    if (strcmp(cmd, \"get_box\") == 0) {\n"
+        "        test_box_t *b = NULL;\n"
+        "        if (!enif_get_resource(env, el[1], p->box_res, (void **)&b)) return enif_make_badarg(env);\n"
+        "        int64_t cur = __atomic_load_n(&b->val, __ATOMIC_ACQUIRE);\n"
+        "        return enif_make_tuple2(env, enif_make_atom(env, \"ok\"), enif_make_int64(env, cur));\n"
+        "    }\n"
+        "    return enif_make_badarg(env);\n"
+        "}\n"
+        "static void test_host_free(void *ptr) {\n"
+        "    test_inst_host_t *h = (test_inst_host_t *)ptr;\n"
+        "    if (!h) return;\n"
+        "    if (h->box) enif_release_resource(h->box);\n"
+        "    free(h);\n"
+        "}\n"
+        "static int test_host_init(w2n_rt_t *rt, ErlNifEnv *env, ERL_NIF_TERM opts) {\n"
+        "    test_priv_t *p = (test_priv_t *)enif_priv_data(env);\n"
+        "    ERL_NIF_TERM v;\n"
+        "    test_box_t *b = NULL;\n"
+        "    if (!p || !enif_get_map_value(env, opts, enif_make_atom(env, \"box\"), &v) ||\n"
+        "        !enif_get_resource(env, v, p->box_res, (void **)&b)) {\n"
+        "        w2n_set_host_err(rt, \"missing box\");\n"
+        "        return -1;\n"
+        "    }\n"
+        "    test_inst_host_t *h = (test_inst_host_t *)calloc(1, sizeof(test_inst_host_t));\n"
+        "    if (!h) { w2n_set_host_err(rt, \"oom\"); return -1; }\n"
+        "    enif_keep_resource(b);\n"
+        "    h->box = b;\n"
+        "    rt->host = h;\n"
+        "    rt->host_dtor = test_host_free;\n"
+        "    return 0;\n"
+        "}\n"
+        "static inline uint32_t test_box_add(w2n_rt_t *rt, uint32_t delta) {\n"
+        "    test_inst_host_t *h = (test_inst_host_t *)rt->host;\n"
+        "    int64_t next = __atomic_add_fetch(&h->box->val, (int64_t)(int32_t)delta, __ATOMIC_ACQ_REL);\n"
+        "    return (uint32_t)next;\n"
+        "}\n"
+        "#endif\n"
+    >>,
+    ok = file:write_file(HostHdr, HostCode),
+
+    Wat = <<
+        "(module\n"
+        "  (import \"box\" \"add\" (func $add (param i32) (result i32)))\n"
+        "  (memory (export \"memory\") 1)\n"
+        "  (func (export \"bump\") (param i32) (result i32)\n"
+        "    (call $add (local.get 0)))\n"
+        ")\n"
+    >>,
+    Mod = w2n_test_box_host,
+    {ok, _} = wasm2nif:compile({wat, Wat}, Mod, #{
+        out_dir => Dir,
+        c_dir => Dir,
+        so_dir => Dir,
+        load => true,
+        host_headers => [HostHdr],
+        host_on_load => "test_on_load",
+        host_unload => "test_on_unload",
+        host_ctl => "test_host_ctl",
+        host_init => "test_host_init",
+        host_imports => #{{<<"box">>, <<"add">>} => "test_box_add"}
+    }),
+
+    %% Allocate shared C resource via host_ctl/1 (no instance needed).
+    {ok, BoxRef} = Mod:host_ctl({new_box, 10}),
+    ?assertEqual({ok, 10}, Mod:host_ctl({get_box, BoxRef})),
+
+    %% Two instances share BoxRef; state survives destroying Inst1.
+    {ok, Inst1} = Mod:new(#{box => BoxRef}),
+    {ok, Inst2} = Mod:new(#{box => BoxRef}),
+    ?assertEqual({ok, [15]}, Mod:bump(Inst1, 5)),
+    ?assertEqual({ok, [22]}, Mod:bump(Inst2, 7)),
+    {ok, Snap} = Mod:snapshot(Inst1),
+    ok = Mod:destroy(Inst1),
+    ?assertEqual({ok, 22}, Mod:host_ctl({get_box, BoxRef})),
+    ?assertEqual({ok, [25]}, Mod:bump(Inst2, 3)),
+
+    %% host_init failure reports host_init_failed with rt->host_err (not memory_limit).
+    ?assertMatch(
+        {error, #{class := host, kind := host_init_failed, msg := <<"missing box">>}},
+        Mod:new(#{})),
+    ?assertMatch(
+        {error, #{class := host, kind := host_init_failed, msg := <<"missing box">>}},
+        Mod:restore(Snap, #{})),
+    {ok, Inst3} = Mod:restore(Snap, #{box => BoxRef}),
+    ?assertEqual({ok, [26]}, Mod:bump(Inst3, 1)),
+    ok = Mod:destroy(Inst2),
+    ok = Mod:destroy(Inst3),
+
+    %% Unconfigured host_ctl returns structured no_host_ctl error.
+    PlainMod = w2n_test_no_host_ctl,
+    {ok, _} = wasm2nif:compile({wat, loop_wat()}, PlainMod, #{
+        out_dir => Dir, c_dir => Dir, so_dir => Dir, load => true
+    }),
+    ?assertMatch(
+        {error, #{class := link, kind := no_host_ctl}},
+        PlainMod:host_ctl(anything)),
+
+    %% Invalid C identifier in host hooks/imports rejected cleanly at compile time.
+    ?assertMatch(
+        {error, {invalid_c_ident, host_on_load, _}},
+        wasm2nif:compile({wat, loop_wat()}, w2n_bad_hook, #{
+            out_dir => Dir, host_on_load => "bad;fn()"
+        })),
+    ?assertMatch(
+        {error, {invalid_c_ident, host_ctl, _}},
+        wasm2nif:compile({wat, loop_wat()}, w2n_bad_hook2, #{
+            out_dir => Dir, host_ctl => "123bad"
+        })),
+    ?assertMatch(
+        {error, {invalid_c_ident, host_unload, _}},
+        wasm2nif:compile({wat, loop_wat()}, w2n_bad_hook3, #{
+            out_dir => Dir, host_unload => "bad-name"
+        })),
+    ?assertMatch(
+        {error, {invalid_c_ident, host_init, _}},
+        wasm2nif:compile({wat, loop_wat()}, w2n_bad_hook4, #{
+            out_dir => Dir, host_init => ""
+        })),
+    ?assertMatch(
+        {error, {invalid_c_ident, {host_import, {<<"box">>, <<"add">>}}, _}},
+        wasm2nif:compile({wat, Wat}, w2n_bad_hook5, #{
+            out_dir => Dir,
+            host_imports => #{{<<"box">>, <<"add">>} => "bad fn"}
+        })).
 
 run_bounded_compile(Fun, OuterTimeoutMs) ->
     Parent = self(),
