@@ -194,6 +194,15 @@ static inline uint32_t w2n_wasi_errno(int e) {
     }
 }
 
+static inline uint32_t w2n_wasi_open_errno(int e) {
+#if defined(__FreeBSD__) || defined(__DragonFly__)
+    if (e == EMLINK) return W2N_WASI_ELOOP;
+#elif defined(__NetBSD__)
+    if (e == EFTYPE) return W2N_WASI_ELOOP;
+#endif
+    return w2n_wasi_errno(e);
+}
+
 static inline uint8_t w2n_wasi_filetype(mode_t m) {
     if (S_ISREG(m)) return W2N_WT_REG;
     if (S_ISDIR(m)) return W2N_WT_DIR;
@@ -493,7 +502,7 @@ static inline uint32_t w2n_wasi_walk_parent(const w2n_wasi_fd_t *base,
             int next = openat(cur, "..", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             int e = errno;
             close(cur);
-            if (next < 0) return w2n_wasi_errno(e);
+            if (next < 0) return w2n_wasi_open_errno(e);
             cur = next;
             if (is_last) {
                 *out_dirfd = cur;
@@ -511,7 +520,7 @@ static inline uint32_t w2n_wasi_walk_parent(const w2n_wasi_fd_t *base,
         int next = openat(cur, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         int e = errno;
         close(cur);
-        if (next < 0) return w2n_wasi_errno(e);
+        if (next < 0) return w2n_wasi_open_errno(e);
         cur = next;
     }
     *out_dirfd = cur;
@@ -1038,7 +1047,7 @@ static inline uint32_t w2n_wasi_path_open(w2n_rt_t *rt, uint32_t dirfd, uint32_t
         }
         close(pfd);
         pfd = -1;
-        if (nfd < 0) return w2n_wasi_errno(e);
+        if (nfd < 0) return w2n_wasi_open_errno(e);
     }
 
     struct stat st;
