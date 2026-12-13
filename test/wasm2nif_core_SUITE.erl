@@ -1,4 +1,11 @@
+%% Copyright (c) 2026 Benoit Chesneau.
+%% SPDX-License-Identifier: Apache-2.0
+
 -module(wasm2nif_core_SUITE).
+-moduledoc """
+Core compiler, runtime, traps, fuel, timeout, `+S 1:1` preemption gate,
+sharded build, and direct NIF wrapper tests.
+""".
 
 -compile([export_all, nowarn_export_all]).
 
@@ -16,7 +23,8 @@ all() ->
      multi_value_and_tail_calls,
      preemption_and_instant_kill,
      negative_kill_without_cancel,
-     sharded_build_matches_single].
+     sharded_build_matches_single,
+     compiler_timeout_single_and_sharded].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(wasm),
@@ -403,6 +411,239 @@ sharded_build_matches_single(Config) ->
     ?assertEqual(RefR, R),
     ok = wasm:destroy(RefI),
     ok = w2n_sharded_t:destroy(I).
+
+%%% ---------------------------------------------- compiler timeout & cleanup ---
+
+compiler_timeout_single_and_sharded(Config) ->
+    BaseDir = filename:join(?config(priv_dir, Config), "cc_timeout_test"),
+    ok = filelib:ensure_path(BaseDir),
+
+    %% 1. Fake compiler that writes a partial output file, prints diagnostics,
+    %%    records its PID, and then hangs indefinitely.
+    HangCC = filename:join(BaseDir, "fake_hang_cc.sh"),
+    PidLog = filename:join(BaseDir, "hang_pids.txt"),
+    HangScript = io_lib:format(
+        "#!/bin/sh\n"
+        "echo $$ >> '~s'\n"
+        "out=''\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
+        "  shift\n"
+        "done\n"
+        "if [ -n \"$out\" ]; then echo partial > \"$out\"; fi\n"
+        "echo 'fake-cc-hanging'\n"
+        "exec sleep 60\n",
+        [PidLog]),
+    ok = file:write_file(HangCC, HangScript),
+    ok = file:change_mode(HangCC, 8#755),
+
+    %% Case A: single-file fast path timeout.
+    SingleDir = filename:join(BaseDir, "single"),
+    ok = filelib:ensure_path(SingleDir),
+    {ok, ResA, ElapsedA, MailboxA} = run_bounded_compile(
+        fun() ->
+            wasm2nif:compile({wat, loop_wat()}, w2n_hang_single, #{
+                out_dir => SingleDir,
+                c_dir => SingleDir,
+                so_dir => SingleDir,
+                shards => 1,
+                cc => HangCC,
+                cc_timeout => 200
+            })
+        end, 3000),
+    ?assertMatch({error, {cc_timeout, 200, _}}, ResA),
+    ?assert(ElapsedA < 2500),
+    ?assertEqual([], MailboxA),
+    ?assertEqual([], filelib:wildcard(filename:join(SingleDir, "*.tmp"))),
+    ?assertEqual([], filelib:wildcard(filename:join(SingleDir, "*.so"))),
+    assert_pids_dead(PidLog),
+    _ = file:delete(PidLog),
+
+    %% Case B: sharded parallel compilation timeout.
+    ShardDir = filename:join(BaseDir, "sharded"),
+    ok = filelib:ensure_path(ShardDir),
+    {ok, ResB, ElapsedB, MailboxB} = run_bounded_compile(
+        fun() ->
+            wasm2nif:compile({wat, indirect_wat()}, w2n_hang_sharded, #{
+                out_dir => ShardDir,
+                c_dir => ShardDir,
+                so_dir => ShardDir,
+                shards => 3,
+                jobs => 3,
+                cc => HangCC,
+                cc_timeout => 250
+            })
+        end, 3000),
+    ?assertMatch({error, {cc_timeout, 250, _}}, ResB),
+    ?assert(ElapsedB < 2500),
+    ?assertEqual([], MailboxB),
+    ?assertEqual([], filelib:wildcard(filename:join(ShardDir, "*.o"))),
+    ?assertEqual([], filelib:wildcard(filename:join(ShardDir, "*.tmp"))),
+    ?assertEqual([], filelib:wildcard(filename:join(ShardDir, "*.so"))),
+    assert_pids_dead(PidLog),
+    _ = file:delete(PidLog),
+
+    %% Case C: one shard fails fast while sibling shards hang; drain must
+    %% terminate siblings instead of waiting forever.
+    MixedCC = filename:join(BaseDir, "fake_mixed_cc.sh"),
+    MixedPidLog = filename:join(BaseDir, "mixed_pids.txt"),
+    MixedScript = io_lib:format(
+        "#!/bin/sh\n"
+        "echo $$ >> '~s'\n"
+        "out=''\n"
+        "src=''\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
+        "  src=\"$1\"\n"
+        "  shift\n"
+        "done\n"
+        "if [ -n \"$out\" ]; then echo partial > \"$out\"; fi\n"
+        "case \"$src\" in\n"
+        "  *_s0.c) echo 'boom' >&2; exit 1 ;;\n"
+        "  *) exec sleep 60 ;;\n"
+        "esac\n",
+        [MixedPidLog]),
+    ok = file:write_file(MixedCC, MixedScript),
+    ok = file:change_mode(MixedCC, 8#755),
+
+    MixedDir = filename:join(BaseDir, "mixed"),
+    ok = filelib:ensure_path(MixedDir),
+    {ok, ResC, ElapsedC, MailboxC} = run_bounded_compile(
+        fun() ->
+            wasm2nif:compile({wat, indirect_wat()}, w2n_mixed_sharded, #{
+                out_dir => MixedDir,
+                c_dir => MixedDir,
+                so_dir => MixedDir,
+                shards => 3,
+                jobs => 3,
+                cc => MixedCC,
+                cc_timeout => 5000
+            })
+        end, 3000),
+    ?assertMatch({error, {compile_shard_failed, _, {cc_failed, 1, _}}}, ResC),
+    ?assert(ElapsedC < 2500),
+    ?assertEqual([], MailboxC),
+    ?assertEqual([], filelib:wildcard(filename:join(MixedDir, "*.o"))),
+    ?assertEqual([], filelib:wildcard(filename:join(MixedDir, "*.tmp"))),
+    assert_pids_dead(MixedPidLog),
+
+    %% Case D: sharded .c -> .o succeeds, then link step hangs; both .o and
+    %% .so.tmp files must be removed cleanly on link timeout.
+    LinkHangCC = filename:join(BaseDir, "fake_link_hang_cc.sh"),
+    LinkPidLog = filename:join(BaseDir, "link_pids.txt"),
+    LinkScript = io_lib:format(
+        "#!/bin/sh\n"
+        "is_compile=0\n"
+        "out=''\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  if [ \"$1\" = '-c' ]; then is_compile=1; shift; continue; fi\n"
+        "  if [ \"$1\" = '-o' ]; then out=\"$2\"; shift 2; continue; fi\n"
+        "  shift\n"
+        "done\n"
+        "if [ -n \"$out\" ]; then echo partial > \"$out\"; fi\n"
+        "if [ \"$is_compile\" = '1' ]; then exit 0; fi\n"
+        "echo $$ >> '~s'\n"
+        "trap '' TERM\n"
+        "exec sleep 60\n",
+        [LinkPidLog]),
+    ok = file:write_file(LinkHangCC, LinkScript),
+    ok = file:change_mode(LinkHangCC, 8#755),
+
+    LinkDir = filename:join(BaseDir, "link_hang"),
+    ok = filelib:ensure_path(LinkDir),
+    {ok, ResD, ElapsedD, MailboxD} = run_bounded_compile(
+        fun() ->
+            wasm2nif:compile({wat, indirect_wat()}, w2n_link_hang, #{
+                out_dir => LinkDir,
+                c_dir => LinkDir,
+                so_dir => LinkDir,
+                shards => 3,
+                jobs => 3,
+                cc => LinkHangCC,
+                cc_timeout => 250
+            })
+        end, 3000),
+    ?assertMatch({error, {cc_timeout, 250, _}}, ResD),
+    ?assert(ElapsedD < 2500),
+    ?assertEqual([], MailboxD),
+    ?assertEqual([], filelib:wildcard(filename:join(LinkDir, "*.o"))),
+    ?assertEqual([], filelib:wildcard(filename:join(LinkDir, "*.tmp"))),
+    ?assertEqual([], filelib:wildcard(filename:join(LinkDir, "*.so"))),
+    assert_pids_dead(LinkPidLog),
+
+    %% Case E: invalid cc_timeout option rejected cleanly.
+    ?assertMatch({error, {invalid_option, cc_timeout, 0}},
+                 wasm2nif:compile({wat, loop_wat()}, w2n_bad_to, #{
+                     out_dir => SingleDir,
+                     cc_timeout => 0
+                 })).
+
+run_bounded_compile(Fun, OuterTimeoutMs) ->
+    Parent = self(),
+    {Pid, MRef} = spawn_monitor(fun() ->
+        T0 = erlang:monotonic_time(millisecond),
+        Res = Fun(),
+        Elapsed = erlang:monotonic_time(millisecond) - T0,
+        %% Give any late port/DOWN/cc_done messages 100 ms to surface.
+        timer:sleep(100),
+        Mailbox = drain_mailbox([]),
+        Parent ! {compile_probe, self(), Res, Elapsed, Mailbox}
+    end),
+    receive
+        {compile_probe, Pid, Res, Elapsed, Mailbox} ->
+            erlang:demonitor(MRef, [flush]),
+            {ok, Res, Elapsed, Mailbox};
+        {'DOWN', MRef, process, Pid, Reason} ->
+            ct:fail({compile_probe_crashed, Reason})
+    after OuterTimeoutMs ->
+        exit(Pid, kill),
+        receive {'DOWN', MRef, process, Pid, _} -> ok after 1000 -> ok end,
+        ct:fail({compiler_hung_past_outer_timeout, OuterTimeoutMs})
+    end.
+
+drain_mailbox(Acc) ->
+    receive
+        Msg -> drain_mailbox([Msg | Acc])
+    after 0 ->
+        lists:reverse(Acc)
+    end.
+
+assert_pids_dead(PidLog) ->
+    case file:read_file(PidLog) of
+        {ok, Bin} ->
+            Pids = [binary_to_list(L) || L <- binary:split(Bin, <<"\n">>, [global, trim_all])],
+            ?assert(Pids =/= []),
+            Kill = os:find_executable("kill"),
+            %% Allow brief kernel reap time, then assert every OS PID is gone.
+            lists:foreach(
+                fun(PidStr) ->
+                        ?assertEqual(dead, wait_pid_dead(Kill, PidStr, 20))
+                end, Pids);
+        {error, enoent} ->
+            ct:fail({pid_log_missing, PidLog})
+    end.
+
+wait_pid_dead(_Kill, _PidStr, 0) -> alive;
+wait_pid_dead(Kill, PidStr, Attempts) ->
+    Port = open_port({spawn_executable, Kill},
+                     [{args, ["-0", PidStr]}, exit_status, stderr_to_stdout, hide]),
+    Status = collect_exit_status(Port),
+    case Status of
+        0 ->
+            timer:sleep(25),
+            wait_pid_dead(Kill, PidStr, Attempts - 1);
+        _ ->
+            dead
+    end.
+
+collect_exit_status(Port) ->
+    receive
+        {Port, {data, _}} -> collect_exit_status(Port);
+        {Port, {exit_status, Code}} -> Code
+    after 1000 ->
+        try erlang:port_close(Port) catch _:_ -> ok end,
+        -1
+    end.
 
 %%% ------------------------------------------------------ gap.erl WAT defs ---
 

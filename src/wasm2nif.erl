@@ -1,3 +1,6 @@
+%% Copyright (c) 2026 Benoit Chesneau.
+%% SPDX-License-Identifier: Apache-2.0
+
 -module(wasm2nif).
 -moduledoc """
 Build-time WebAssembly to portable C11 BEAM NIF compiler.
@@ -13,6 +16,9 @@ The generated Erlang module and `.so` have zero runtime dependency on
 
 -export([compile_file/3, compile/3, compile/2, compile_file/2]).
 -export([priv_c_src_dir/0, erts_include_dir/0]).
+
+-define(DEFAULT_CC_TIMEOUT_MS, 120000).
+-define(WORKER_STOP_GRACE_MS, 500).
 
 -doc "Compile a `.wasm` file on disk with default options.".
 -spec compile_file(file:filename_all(), atom()) -> {ok, map()} | {error, term()}.
@@ -49,6 +55,7 @@ Options:
 - `shards`: `auto` (default) or positive integer `K`
 - `jobs`: parallel `cc -c` worker count (default `erlang:system_info(schedulers_online)`)
 - `cc`: C compiler executable (default `os:getenv("CC", "cc")`)
+- `cc_timeout`: C compiler timeout in milliseconds or `infinity` (default `120000`)
 - `opt_level`: optimization flag (default `"-O2"`)
 - `cflags`: extra C compiler flags list (default `[]`)
 - `wasi`: `auto` (default) | `true` | `false`
@@ -60,22 +67,38 @@ Options:
 -spec compile(binary() | {wat, binary()}, atom(), map()) ->
           {ok, map()} | {error, term()}.
 compile({wat, Wat}, ModuleName, Opts) when is_binary(Wat), is_atom(ModuleName), is_map(Opts) ->
-    case wasm:encode({wat, Wat}) of
-        {ok, Bytes} -> compile(Bytes, ModuleName, Opts);
-        {error, _} = Err -> Err
+    case parse_cc_timeout(Opts) of
+        {error, _} = Err -> Err;
+        {ok, _} ->
+            case wasm:encode({wat, Wat}) of
+                {ok, Bytes} -> compile(Bytes, ModuleName, Opts);
+                {error, _} = Err -> Err
+            end
     end;
 compile(Bytes, ModuleName, Opts) when is_binary(Bytes), is_atom(ModuleName), is_map(Opts) ->
-    Sha256 = crypto:hash(sha256, Bytes),
-    ShaHex = binary:encode_hex(Sha256, lowercase),
-    case decode_and_validate(Bytes) of
+    case parse_cc_timeout(Opts) of
         {error, _} = Err -> Err;
-        {ok, ValidMod} ->
-            COpts = Opts#{sha256 => Sha256},
-            case wasm2nif_c:generate(ValidMod, ModuleName, COpts) of
+        {ok, CcTimeout} ->
+            Sha256 = crypto:hash(sha256, Bytes),
+            ShaHex = binary:encode_hex(Sha256, lowercase),
+            case decode_and_validate(Bytes) of
                 {error, _} = Err -> Err;
-                {ok, CRes} ->
-                    emit_and_build(ModuleName, ShaHex, CRes, Opts)
+                {ok, ValidMod} ->
+                    COpts = Opts#{sha256 => Sha256},
+                    case wasm2nif_c:generate(ValidMod, ModuleName, COpts) of
+                        {error, _} = Err -> Err;
+                        {ok, CRes} ->
+                            emit_and_build(ModuleName, ShaHex, CRes,
+                                           Opts#{cc_timeout => CcTimeout})
+                    end
             end
+    end.
+
+parse_cc_timeout(Opts) ->
+    case maps:get(cc_timeout, Opts, ?DEFAULT_CC_TIMEOUT_MS) of
+        infinity -> {ok, infinity};
+        Ms when is_integer(Ms), Ms > 0 -> {ok, Ms};
+        Bad -> {error, {invalid_option, cc_timeout, Bad}}
     end.
 
 decode_and_validate(Bytes) ->
@@ -197,12 +220,15 @@ compile_c_sources(CSourcePaths, CDir, SoPath, Opts) ->
                  "-fPIC", "-ffp-contract=off", "-ftrapping-math"] ++
                 FeatureFlag ++ OptFlags ++ SanFlags ++ ExtraCFlags ++ IncFlags,
 
+    TimeoutMs = maps:get(cc_timeout, Opts, ?DEFAULT_CC_TIMEOUT_MS),
+    Deadline = make_deadline(TimeoutMs),
+
     case CSourcePaths of
         [SingleC] ->
             %% Single-file fast path: one cc invocation directly to .so.
             TmpSo = SoPath ++ "." ++ integer_to_list(erlang:unique_integer([positive])) ++ ".tmp",
             Args = BaseFlags ++ LdFlags ++ ["-o", TmpSo, SingleC, "-lm"],
-            case run_cc(CC, Args) of
+            case run_cc(CC, Args, TimeoutMs, Deadline, undefined) of
                 ok ->
                     ok = file:rename(TmpSo, SoPath),
                     {ok, SoPath};
@@ -214,7 +240,7 @@ compile_c_sources(CSourcePaths, CDir, SoPath, Opts) ->
             %% Sharded parallel compilation: compile each .c -> .o in parallel, then link.
             Jobs = maps:get(jobs, Opts, erlang:system_info(schedulers_online)),
             ObjPairs = [{C, filename:rootname(C) ++ ".o"} || C <- ManyCs],
-            case compile_objects_parallel(CC, BaseFlags, ObjPairs, Jobs) of
+            case compile_objects_parallel(CC, BaseFlags, ObjPairs, Jobs, TimeoutMs, Deadline) of
                 {error, _} = Err ->
                     _ = [file:delete(O) || {_, O} <- ObjPairs],
                     Err;
@@ -222,7 +248,7 @@ compile_c_sources(CSourcePaths, CDir, SoPath, Opts) ->
                     Objs = [O || {_, O} <- ObjPairs],
                     TmpSo = SoPath ++ "." ++ integer_to_list(erlang:unique_integer([positive])) ++ ".tmp",
                     LinkArgs = SanFlags ++ LdFlags ++ ["-o", TmpSo] ++ Objs ++ ["-lm"],
-                    LinkRes = run_cc(CC, LinkArgs),
+                    LinkRes = run_cc(CC, LinkArgs, TimeoutMs, Deadline, undefined),
                     _ = [file:delete(O) || O <- Objs],
                     case LinkRes of
                         ok ->
@@ -235,69 +261,263 @@ compile_c_sources(CSourcePaths, CDir, SoPath, Opts) ->
             end
     end.
 
-compile_objects_parallel(CC, BaseFlags, ObjPairs, Jobs) ->
+compile_objects_parallel(CC, BaseFlags, ObjPairs, Jobs, TimeoutMs, Deadline) ->
     Parent = self(),
+    Ref = make_ref(),
     MaxWorkers = max(1, min(Jobs, length(ObjPairs))),
-    run_pool(ObjPairs, #{}, MaxWorkers, fun({C, O}) ->
-        spawn_monitor(fun() ->
-            Res = run_cc(CC, BaseFlags ++ ["-c", "-o", O, C]),
-            Parent ! {cc_done, self(), C, Res}
-        end)
-    end).
+    Res = run_pool(ObjPairs, #{}, MaxWorkers, Ref, TimeoutMs, Deadline,
+                   fun({C, O}) ->
+                       spawn_monitor(fun() ->
+                           R = run_cc(CC, BaseFlags ++ ["-c", "-o", O, C],
+                                      TimeoutMs, Deadline, Ref),
+                           Parent ! {cc_done, Ref, self(), C, R}
+                       end)
+                   end),
+    flush_cc_done(Ref),
+    Res.
 
-run_pool([], Running, _Max, _SpawnFun) when map_size(Running) =:= 0 ->
+run_pool([], Running, _Max, _Ref, _TimeoutMs, _Deadline, _SpawnFun)
+  when map_size(Running) =:= 0 ->
     ok;
-run_pool([Task | Rest], Running, Max, SpawnFun) when map_size(Running) < Max ->
-    {Pid, MRef} = SpawnFun(Task),
-    run_pool(Rest, Running#{Pid => MRef}, Max, SpawnFun);
-run_pool(Queue, Running, Max, SpawnFun) ->
+run_pool([Task | Rest], Running, Max, Ref, TimeoutMs, Deadline, SpawnFun)
+  when map_size(Running) < Max ->
+    case remaining_ms(Deadline) of
+        0 ->
+            stop_workers(Running, Ref),
+            {error, {cc_timeout, TimeoutMs, <<>>}};
+        _ ->
+            {Pid, MRef} = SpawnFun(Task),
+            run_pool(Rest, Running#{Pid => MRef}, Max, Ref, TimeoutMs, Deadline, SpawnFun)
+    end;
+run_pool(Queue, Running, Max, Ref, TimeoutMs, Deadline, SpawnFun) ->
+    Rem = remaining_ms(Deadline),
     receive
-        {cc_done, Pid, _C, ok} ->
+        {cc_done, Ref, Pid, _C, ok} when is_map_key(Pid, Running) ->
             {MRef, Running1} = maps:take(Pid, Running),
             erlang:demonitor(MRef, [flush]),
-            run_pool(Queue, Running1, Max, SpawnFun);
-        {cc_done, Pid, C, {error, Reason}} ->
+            run_pool(Queue, Running1, Max, Ref, TimeoutMs, Deadline, SpawnFun);
+        {cc_done, Ref, Pid, _C, {error, {cc_timeout, _, _}} = Err}
+          when is_map_key(Pid, Running) ->
             {MRef, Running1} = maps:take(Pid, Running),
             erlang:demonitor(MRef, [flush]),
-            drain_running(Running1),
+            stop_workers(Running1, Ref),
+            Err;
+        {cc_done, Ref, Pid, C, {error, Reason}} when is_map_key(Pid, Running) ->
+            {MRef, Running1} = maps:take(Pid, Running),
+            erlang:demonitor(MRef, [flush]),
+            stop_workers(Running1, Ref),
             {error, {compile_shard_failed, C, Reason}};
-        {'DOWN', MRef, process, Pid, Reason} when Reason =/= normal ->
+        {'DOWN', MRef, process, Pid, normal}
+          when is_map_key(Pid, Running), map_get(Pid, Running) =:= MRef ->
             Running1 = maps:remove(Pid, Running),
-            erlang:demonitor(MRef, [flush]),
-            drain_running(Running1),
+            receive
+                {cc_done, Ref, Pid, _C, ok} ->
+                    run_pool(Queue, Running1, Max, Ref, TimeoutMs, Deadline, SpawnFun);
+                {cc_done, Ref, Pid, _C, {error, {cc_timeout, _, _}} = Err} ->
+                    stop_workers(Running1, Ref),
+                    Err;
+                {cc_done, Ref, Pid, C, {error, Reason}} ->
+                    stop_workers(Running1, Ref),
+                    {error, {compile_shard_failed, C, Reason}}
+            after 100 ->
+                stop_workers(Running1, Ref),
+                {error, {cc_worker_crashed, normal}}
+            end;
+        {'DOWN', MRef, process, Pid, Reason}
+          when is_map_key(Pid, Running), map_get(Pid, Running) =:= MRef ->
+            Running1 = maps:remove(Pid, Running),
+            stop_workers(Running1, Ref),
             {error, {cc_worker_crashed, Reason}}
+    after Rem ->
+        stop_workers(Running, Ref),
+        {error, {cc_timeout, TimeoutMs, <<>>}}
     end.
 
-drain_running(Running) when map_size(Running) =:= 0 -> ok;
-drain_running(Running) ->
+stop_workers(Running, _Ref) when map_size(Running) =:= 0 ->
+    ok;
+stop_workers(Running, Ref) ->
+    maps:foreach(fun(Pid, _MRef) -> Pid ! {cancel_cc, Ref} end, Running),
+    GraceDeadline = erlang:monotonic_time(millisecond) + ?WORKER_STOP_GRACE_MS,
+    Remaining = await_workers_down(Running, Ref, GraceDeadline),
+    maps:foreach(fun(Pid, _MRef) -> exit(Pid, kill) end, Remaining),
+    ok = await_workers_killed(Remaining, Ref),
+    flush_cc_done(Ref).
+
+await_workers_down(Running, _Ref, _Deadline) when map_size(Running) =:= 0 ->
+    #{};
+await_workers_down(Running, Ref, Deadline) ->
+    Rem = remaining_ms(Deadline),
     receive
-        {cc_done, Pid, _, _} ->
-            {MRef, R1} = maps:take(Pid, Running),
-            erlang:demonitor(MRef, [flush]),
-            drain_running(R1);
-        {'DOWN', _MRef, process, Pid, _} ->
-            drain_running(maps:remove(Pid, Running))
+        {'DOWN', MRef, process, Pid, _Reason}
+          when is_map_key(Pid, Running), map_get(Pid, Running) =:= MRef ->
+            await_workers_down(maps:remove(Pid, Running), Ref, Deadline);
+        {cc_done, Ref, _Pid, _C, _Res} ->
+            await_workers_down(Running, Ref, Deadline)
+    after Rem ->
+        Running
     end.
 
-run_cc(CC, Args) ->
-    Exec = case os:find_executable(CC) of
-               false -> CC;
-               Found -> Found
-           end,
-    Port = open_port({spawn_executable, Exec},
-                     [{args, Args}, binary, exit_status, stderr_to_stdout, hide]),
-    collect_port(Port, []).
+await_workers_killed(Running, _Ref) when map_size(Running) =:= 0 ->
+    ok;
+await_workers_killed(Running, Ref) ->
+    receive
+        {'DOWN', MRef, process, Pid, _Reason}
+          when is_map_key(Pid, Running), map_get(Pid, Running) =:= MRef ->
+            await_workers_killed(maps:remove(Pid, Running), Ref);
+        {cc_done, Ref, _Pid, _C, _Res} ->
+            await_workers_killed(Running, Ref)
+    after ?WORKER_STOP_GRACE_MS ->
+        maps:foreach(fun(_Pid, MRef) -> erlang:demonitor(MRef, [flush]) end, Running),
+        ok
+    end.
 
-collect_port(Port, Acc) ->
+flush_cc_done(Ref) ->
+    receive
+        {cc_done, Ref, _, _, _} -> flush_cc_done(Ref)
+    after 0 ->
+        ok
+    end.
+
+run_cc(CC, Args, TimeoutMs, Deadline, CancelRef) ->
+    case check_cancelled(CancelRef) of
+        true ->
+            {error, cc_cancelled};
+        false ->
+            case remaining_ms(Deadline) of
+                0 ->
+                    {error, {cc_timeout, TimeoutMs, <<>>}};
+                _ ->
+                    Exec = case os:find_executable(CC) of
+                               false -> CC;
+                               Found -> Found
+                           end,
+                    try open_port({spawn_executable, Exec},
+                                  [{args, Args}, binary, exit_status,
+                                   stderr_to_stdout, hide]) of
+                        Port ->
+                            collect_port(Port, [], TimeoutMs, Deadline, CancelRef)
+                    catch
+                        error:Reason ->
+                            {error, {cc_spawn_failed, CC, Reason}}
+                    end
+            end
+    end.
+
+check_cancelled(undefined) ->
+    false;
+check_cancelled(CancelRef) ->
+    receive
+        {cancel_cc, CancelRef} -> true
+    after 0 ->
+        false
+    end.
+
+collect_port(Port, Acc, TimeoutMs, Deadline, CancelRef) ->
+    Rem = remaining_ms(Deadline),
     receive
         {Port, {data, Chunk}} ->
-            collect_port(Port, [Chunk | Acc]);
+            collect_port(Port, [Chunk | Acc], TimeoutMs, Deadline, CancelRef);
         {Port, {exit_status, 0}} ->
+            flush_port(Port),
             ok;
         {Port, {exit_status, Code}} ->
+            flush_port(Port),
             Out = iolist_to_binary(lists:reverse(Acc)),
-            {error, {cc_failed, Code, Out}}
+            {error, {cc_failed, Code, Out}};
+        {cancel_cc, CancelRef} when CancelRef =/= undefined ->
+            stop_port(Port),
+            {error, cc_cancelled}
+    after Rem ->
+        stop_port(Port),
+        Out = iolist_to_binary(lists:reverse(Acc)),
+        {error, {cc_timeout, TimeoutMs, Out}}
     end.
+
+stop_port(Port) ->
+    OsPid = case erlang:port_info(Port, os_pid) of
+                {os_pid, Pid} -> Pid;
+                undefined -> undefined
+            end,
+    terminate_os_pid(Port, OsPid),
+    try erlang:port_close(Port) catch _:_ -> ok end,
+    flush_port(Port).
+
+terminate_os_pid(_Port, undefined) ->
+    ok;
+terminate_os_pid(Port, OsPid) when is_integer(OsPid), OsPid > 0 ->
+    case os:type() of
+        {unix, _} ->
+            case os:find_executable("kill") of
+                false ->
+                    ok;
+                KillExe ->
+                    PidStr = integer_to_list(OsPid),
+                    _ = run_kill(KillExe, ["-TERM", PidStr]),
+                    case await_port_exit(Port, 50) of
+                        exited ->
+                            ok;
+                        still_open ->
+                            _ = run_kill(KillExe, ["-KILL", PidStr]),
+                            _ = await_port_exit(Port, 100),
+                            ok
+                    end
+            end;
+        _ ->
+            ok
+    end.
+
+await_port_exit(Port, WaitMs) ->
+    Deadline = erlang:monotonic_time(millisecond) + WaitMs,
+    await_port_exit_loop(Port, Deadline).
+
+await_port_exit_loop(Port, Deadline) ->
+    Rem = remaining_ms(Deadline),
+    receive
+        {Port, {data, _}} ->
+            await_port_exit_loop(Port, Deadline);
+        {Port, {exit_status, _}} ->
+            exited
+    after Rem ->
+        still_open
+    end.
+
+run_kill(KillExe, Args) ->
+    try open_port({spawn_executable, KillExe},
+                  [{args, Args}, binary, exit_status, stderr_to_stdout, hide]) of
+        Port -> wait_kill_port(Port)
+    catch
+        _:_ -> ok
+    end.
+
+wait_kill_port(Port) ->
+    receive
+        {Port, {data, _}} ->
+            wait_kill_port(Port);
+        {Port, {exit_status, _}} ->
+            flush_port(Port),
+            ok
+    after 1000 ->
+        try erlang:port_close(Port) catch _:_ -> ok end,
+        flush_port(Port),
+        ok
+    end.
+
+flush_port(Port) ->
+    receive
+        {Port, _} -> flush_port(Port)
+    after 0 ->
+        ok
+    end.
+
+make_deadline(infinity) ->
+    infinity;
+make_deadline(Ms) ->
+    erlang:monotonic_time(millisecond) + Ms.
+
+remaining_ms(infinity) ->
+    infinity;
+remaining_ms(Deadline) ->
+    max(0, Deadline - erlang:monotonic_time(millisecond)).
 
 compile_and_maybe_load_erl(ErlPath, OutDir, ModuleName, Load) ->
     case compile:file(ErlPath, [{outdir, OutDir}, return_errors, binary]) of
