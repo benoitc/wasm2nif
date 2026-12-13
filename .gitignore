@@ -1,0 +1,13 @@
+_build/
+_checkouts/
+rebar.lock
+erl_crash.dump
+*.beam
+*.o
+*.so
+*.dylib
+*.dSYM/
+doc/
+logs/
+ct_logs/
+.DS_Store

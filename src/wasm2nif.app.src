@@ -1,0 +1,11 @@
+{application, wasm2nif, [
+    {description, "Build-time WebAssembly to C11 BEAM NIF compiler"},
+    {vsn, "0.1.0"},
+    {registered, []},
+    {applications, [kernel, stdlib, crypto, wasm]},
+    {env, []},
+    {modules, []},
+    {licenses, ["Apache-2.0"]},
+    {links, [{"GitHub", "https://github.com/benoitc/wasm2nif"}]},
+    {files, ["src", "priv/c_src", "rebar.config", "README.md", "LICENSE"]}
+]}.
