@@ -1,3 +1,6 @@
+/* Copyright (c) 2026 Benoit Chesneau.
+ * SPDX-License-Identifier: Apache-2.0
+ */
 /* wasm2nif_wasi.h - Capability-scoped portable C11 WASI Preview 1 shim.
  *
  * Security invariants:
@@ -519,40 +522,89 @@ static inline uint32_t w2n_wasi_walk_parent(const w2n_wasi_fd_t *base,
 
 /* ------------------------------------------- WASI Preview 1 entrypoints */
 
+static inline const w2n_mem_t *w2n_wasi_mem(w2n_rt_t *rt) {
+    if (W2N_UNLIKELY(rt->n_mems == 0 || !rt->mems)) {
+        w2n_trap(rt, W2N_TRAP_OOB_MEM);
+    }
+    return &rt->mems[0];
+}
+
+static inline void w2n_wasi_put_u32(uint8_t *dst, uint32_t v) {
+    uint32_t le = w2n_le32(v);
+    memcpy(dst, &le, 4);
+}
+
+static inline void w2n_wasi_put_u64(uint8_t *dst, uint64_t v) {
+    uint64_t le = w2n_le64(v);
+    memcpy(dst, &le, 8);
+}
+
+static inline uint32_t w2n_wasi_get_u32(const uint8_t *src) {
+    uint32_t le;
+    memcpy(&le, src, 4);
+    return w2n_le32(le);
+}
+
+static inline const uint8_t *w2n_wasi_check_iovs(w2n_rt_t *rt,
+                                                 const w2n_mem_t *m,
+                                                 uint32_t iovs_p,
+                                                 uint32_t iovs_len) {
+    const uint8_t *iovs = w2n_mem_ptr(rt, m, iovs_p, 0,
+                                      (uint64_t)iovs_len * 8ULL);
+    for (uint32_t i = 0; i < iovs_len; i++) {
+        uint32_t bp = w2n_wasi_get_u32(iovs + (size_t)i * 8u);
+        uint32_t bl = w2n_wasi_get_u32(iovs + (size_t)i * 8u + 4u);
+        (void)w2n_mem_ptr(rt, m, bp, 0, bl);
+    }
+    return iovs;
+}
+
 static inline uint32_t w2n_wasi_args_sizes_get(w2n_rt_t *rt, uint32_t argc_p, uint32_t buf_p) {
     w2n_wasi_t *w = (w2n_wasi_t *)rt->wasi;
-    w2n_store_u32(rt, &rt->mems[0], argc_p, 0, w->argc);
-    w2n_store_u32(rt, &rt->mems[0], buf_p, 0, (uint32_t)w->args_buf_size);
+    const w2n_mem_t *m = w2n_wasi_mem(rt);
+    uint8_t *argc_dst = w2n_mem_ptr(rt, m, argc_p, 0, 4);
+    uint8_t *buf_dst = w2n_mem_ptr(rt, m, buf_p, 0, 4);
+    w2n_wasi_put_u32(argc_dst, w->argc);
+    w2n_wasi_put_u32(buf_dst, (uint32_t)w->args_buf_size);
     return W2N_WASI_ESUCCESS;
 }
 
 static inline uint32_t w2n_wasi_args_get(w2n_rt_t *rt, uint32_t argv_p, uint32_t buf_p) {
     w2n_wasi_t *w = (w2n_wasi_t *)rt->wasi;
-    uint32_t cur = buf_p;
+    const w2n_mem_t *m = w2n_wasi_mem(rt);
+    uint8_t *argv_dst = w2n_mem_ptr(rt, m, argv_p, 0, (uint64_t)w->argc * 4ULL);
+    uint8_t *buf_dst = w2n_mem_ptr(rt, m, buf_p, 0, w->args_buf_size);
+    size_t off = 0;
     for (uint32_t i = 0; i < w->argc; i++) {
         size_t n = strlen(w->args[i]) + 1;
-        w2n_store_u32(rt, &rt->mems[0], argv_p + i * 4u, 0, cur);
-        memcpy(w2n_mem_ptr(rt, &rt->mems[0], cur, 0, n), w->args[i], n);
-        cur += (uint32_t)n;
+        w2n_wasi_put_u32(argv_dst + (size_t)i * 4u, buf_p + (uint32_t)off);
+        memcpy(buf_dst + off, w->args[i], n);
+        off += n;
     }
     return W2N_WASI_ESUCCESS;
 }
 
 static inline uint32_t w2n_wasi_environ_sizes_get(w2n_rt_t *rt, uint32_t cnt_p, uint32_t buf_p) {
     w2n_wasi_t *w = (w2n_wasi_t *)rt->wasi;
-    w2n_store_u32(rt, &rt->mems[0], cnt_p, 0, w->envc);
-    w2n_store_u32(rt, &rt->mems[0], buf_p, 0, (uint32_t)w->env_buf_size);
+    const w2n_mem_t *m = w2n_wasi_mem(rt);
+    uint8_t *cnt_dst = w2n_mem_ptr(rt, m, cnt_p, 0, 4);
+    uint8_t *buf_dst = w2n_mem_ptr(rt, m, buf_p, 0, 4);
+    w2n_wasi_put_u32(cnt_dst, w->envc);
+    w2n_wasi_put_u32(buf_dst, (uint32_t)w->env_buf_size);
     return W2N_WASI_ESUCCESS;
 }
 
 static inline uint32_t w2n_wasi_environ_get(w2n_rt_t *rt, uint32_t env_p, uint32_t buf_p) {
     w2n_wasi_t *w = (w2n_wasi_t *)rt->wasi;
-    uint32_t cur = buf_p;
+    const w2n_mem_t *m = w2n_wasi_mem(rt);
+    uint8_t *env_dst = w2n_mem_ptr(rt, m, env_p, 0, (uint64_t)w->envc * 4ULL);
+    uint8_t *buf_dst = w2n_mem_ptr(rt, m, buf_p, 0, w->env_buf_size);
+    size_t off = 0;
     for (uint32_t i = 0; i < w->envc; i++) {
         size_t n = strlen(w->envs[i]) + 1;
-        w2n_store_u32(rt, &rt->mems[0], env_p + i * 4u, 0, cur);
-        memcpy(w2n_mem_ptr(rt, &rt->mems[0], cur, 0, n), w->envs[i], n);
-        cur += (uint32_t)n;
+        w2n_wasi_put_u32(env_dst + (size_t)i * 4u, buf_p + (uint32_t)off);
+        memcpy(buf_dst + off, w->envs[i], n);
+        off += n;
     }
     return W2N_WASI_ESUCCESS;
 }
@@ -561,7 +613,8 @@ static inline uint32_t w2n_wasi_clock_res_get(w2n_rt_t *rt, uint32_t id, uint32_
     w2n_wasi_t *w = (w2n_wasi_t *)rt->wasi;
     if (!w->allow_clocks) return W2N_WASI_EPERM;
     if (id > 3u) return W2N_WASI_EINVAL;
-    w2n_store_u64(rt, &rt->mems[0], out_p, 0, 1000ULL);
+    uint8_t *out_dst = w2n_mem_ptr(rt, w2n_wasi_mem(rt), out_p, 0, 8);
+    w2n_wasi_put_u64(out_dst, 1000ULL);
     return W2N_WASI_ESUCCESS;
 }
 
@@ -578,16 +631,17 @@ static inline uint32_t w2n_wasi_clock_time_get(w2n_rt_t *rt, uint32_t id, uint64
     case 3u: cid = CLOCK_THREAD_CPUTIME_ID; break;
     default: return W2N_WASI_EINVAL;
     }
+    uint8_t *out_dst = w2n_mem_ptr(rt, w2n_wasi_mem(rt), out_p, 0, 8);
     if (clock_gettime(cid, &ts) != 0) return w2n_wasi_errno(errno);
     uint64_t ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-    w2n_store_u64(rt, &rt->mems[0], out_p, 0, ns);
+    w2n_wasi_put_u64(out_dst, ns);
     return W2N_WASI_ESUCCESS;
 }
 
 static inline uint32_t w2n_wasi_random_get(w2n_rt_t *rt, uint32_t buf_p, uint32_t len) {
     w2n_wasi_t *w = (w2n_wasi_t *)rt->wasi;
     if (!w->allow_random) return W2N_WASI_EPERM;
-    uint8_t *dst = w2n_mem_ptr(rt, &rt->mems[0], buf_p, 0, len);
+    uint8_t *dst = w2n_mem_ptr(rt, w2n_wasi_mem(rt), buf_p, 0, len);
     if (len == 0) return W2N_WASI_ESUCCESS;
 #if defined(W2N_HAVE_ARC4RANDOM)
     arc4random_buf(dst, len);
@@ -627,11 +681,9 @@ static inline uint32_t w2n_wasi_fd_prestat_get(w2n_rt_t *rt, uint32_t fd, uint32
     w2n_wasi_t *w = (w2n_wasi_t *)rt->wasi;
     w2n_wasi_fd_t *f = w2n_wasi_get_fd(w, fd);
     if (!f || !f->is_preopen || !f->preopen_name) return W2N_WASI_EBADF;
-    uint8_t *dst = w2n_mem_ptr(rt, &rt->mems[0], out_p, 0, 8);
-    uint32_t tag = 0u; /* PREOPENTYPE_DIR */
-    uint32_t nlen = w2n_le32((uint32_t)strlen(f->preopen_name));
-    memcpy(dst + 0, &tag, 4);
-    memcpy(dst + 4, &nlen, 4);
+    uint8_t *dst = w2n_mem_ptr(rt, w2n_wasi_mem(rt), out_p, 0, 8);
+    w2n_wasi_put_u32(dst + 0, 0u); /* PREOPENTYPE_DIR */
+    w2n_wasi_put_u32(dst + 4, (uint32_t)strlen(f->preopen_name));
     return W2N_WASI_ESUCCESS;
 }
 
@@ -641,7 +693,7 @@ static inline uint32_t w2n_wasi_fd_prestat_dir_name(w2n_rt_t *rt, uint32_t fd, u
     if (!f || !f->is_preopen || !f->preopen_name) return W2N_WASI_EBADF;
     size_t n = strlen(f->preopen_name);
     if (path_len < n) return W2N_WASI_ENAMETOOLONG;
-    uint8_t *dst = w2n_mem_ptr(rt, &rt->mems[0], path_p, 0, n);
+    uint8_t *dst = w2n_mem_ptr(rt, w2n_wasi_mem(rt), path_p, 0, n);
     if (n > 0) memcpy(dst, f->preopen_name, n);
     return W2N_WASI_ESUCCESS;
 }
@@ -650,7 +702,7 @@ static inline uint32_t w2n_wasi_fd_fdstat_get(w2n_rt_t *rt, uint32_t fd, uint32_
     w2n_wasi_t *w = (w2n_wasi_t *)rt->wasi;
     w2n_wasi_fd_t *f = w2n_wasi_get_fd(w, fd);
     if (!f) return W2N_WASI_EBADF;
-    uint8_t *dst = w2n_mem_ptr(rt, &rt->mems[0], out_p, 0, 24);
+    uint8_t *dst = w2n_mem_ptr(rt, w2n_wasi_mem(rt), out_p, 0, 24);
     memset(dst, 0, 24);
     if (fd < 3u) {
         dst[0] = W2N_WT_CHAR;
@@ -660,9 +712,9 @@ static inline uint32_t w2n_wasi_fd_fdstat_get(w2n_rt_t *rt, uint32_t fd, uint32_
         struct stat st;
         dst[0] = (fstat(f->host_fd, &st) == 0) ? w2n_wasi_filetype(st.st_mode) : W2N_WT_REG;
     }
-    uint64_t rights = w2n_le64(f->writable ? W2N_RIGHTS_RW : W2N_RIGHTS_RO);
-    memcpy(dst + 8, &rights, 8);
-    memcpy(dst + 16, &rights, 8);
+    uint64_t rights = f->writable ? W2N_RIGHTS_RW : W2N_RIGHTS_RO;
+    w2n_wasi_put_u64(dst + 8, rights);
+    w2n_wasi_put_u64(dst + 16, rights);
     return W2N_WASI_ESUCCESS;
 }
 
@@ -677,7 +729,7 @@ static inline uint32_t w2n_wasi_fd_filestat_get(w2n_rt_t *rt, uint32_t fd, uint3
     w2n_wasi_t *w = (w2n_wasi_t *)rt->wasi;
     w2n_wasi_fd_t *f = w2n_wasi_get_fd(w, fd);
     if (!f) return W2N_WASI_EBADF;
-    uint8_t *dst = w2n_mem_ptr(rt, &rt->mems[0], out_p, 0, 64);
+    uint8_t *dst = w2n_mem_ptr(rt, w2n_wasi_mem(rt), out_p, 0, 64);
     if (f->host_fd < 0) {
         memset(dst, 0, 64);
         dst[16] = W2N_WT_CHAR;
@@ -711,12 +763,15 @@ static inline uint32_t w2n_wasi_fd_read(w2n_rt_t *rt, uint32_t fd, uint32_t iovs
     w2n_wasi_t *w = (w2n_wasi_t *)rt->wasi;
     w2n_wasi_fd_t *f = w2n_wasi_get_fd(w, fd);
     if (!f) return W2N_WASI_EBADF;
+    const w2n_mem_t *m = w2n_wasi_mem(rt);
+    uint8_t *nread_dst = w2n_mem_ptr(rt, m, nread_p, 0, 4);
+    const uint8_t *iovs = w2n_wasi_check_iovs(rt, m, iovs_p, iovs_len);
     uint32_t total = 0;
     for (uint32_t i = 0; i < iovs_len; i++) {
-        uint32_t bp = w2n_load_u32(rt, &rt->mems[0], iovs_p + i * 8u, 0);
-        uint32_t bl = w2n_load_u32(rt, &rt->mems[0], iovs_p + i * 8u, 4);
-        uint8_t *dst = w2n_mem_ptr(rt, &rt->mems[0], bp, 0, bl);
+        uint32_t bp = w2n_wasi_get_u32(iovs + (size_t)i * 8u);
+        uint32_t bl = w2n_wasi_get_u32(iovs + (size_t)i * 8u + 4u);
         if (bl == 0) continue;
+        uint8_t *dst = m->data + bp;
         if (fd == 0u) {
             size_t avail = w->stdin_len - w->stdin_pos;
             size_t take = bl < avail ? bl : avail;
@@ -735,7 +790,7 @@ static inline uint32_t w2n_wasi_fd_read(w2n_rt_t *rt, uint32_t fd, uint32_t iovs
             if ((uint32_t)n < bl) break;
         }
     }
-    w2n_store_u32(rt, &rt->mems[0], nread_p, 0, total);
+    w2n_wasi_put_u32(nread_dst, total);
     return W2N_WASI_ESUCCESS;
 }
 
@@ -743,18 +798,21 @@ static inline uint32_t w2n_wasi_fd_pread(w2n_rt_t *rt, uint32_t fd, uint32_t iov
     w2n_wasi_t *w = (w2n_wasi_t *)rt->wasi;
     w2n_wasi_fd_t *f = w2n_wasi_get_fd(w, fd);
     if (!f || f->host_fd < 0) return W2N_WASI_EBADF;
+    const w2n_mem_t *m = w2n_wasi_mem(rt);
+    uint8_t *nread_dst = w2n_mem_ptr(rt, m, nread_p, 0, 4);
+    const uint8_t *iovs = w2n_wasi_check_iovs(rt, m, iovs_p, iovs_len);
     uint32_t total = 0;
     for (uint32_t i = 0; i < iovs_len; i++) {
-        uint32_t bp = w2n_load_u32(rt, &rt->mems[0], iovs_p + i * 8u, 0);
-        uint32_t bl = w2n_load_u32(rt, &rt->mems[0], iovs_p + i * 8u, 4);
-        uint8_t *dst = w2n_mem_ptr(rt, &rt->mems[0], bp, 0, bl);
+        uint32_t bp = w2n_wasi_get_u32(iovs + (size_t)i * 8u);
+        uint32_t bl = w2n_wasi_get_u32(iovs + (size_t)i * 8u + 4u);
         if (bl == 0) continue;
+        uint8_t *dst = m->data + bp;
         ssize_t n = pread(f->host_fd, dst, bl, (off_t)(off + total));
         if (n < 0) return w2n_wasi_errno(errno);
         total += (uint32_t)n;
         if ((uint32_t)n < bl) break;
     }
-    w2n_store_u32(rt, &rt->mems[0], nread_p, 0, total);
+    w2n_wasi_put_u32(nread_dst, total);
     return W2N_WASI_ESUCCESS;
 }
 
@@ -763,12 +821,15 @@ static inline uint32_t w2n_wasi_fd_write(w2n_rt_t *rt, uint32_t fd, uint32_t iov
     w2n_wasi_fd_t *f = w2n_wasi_get_fd(w, fd);
     if (!f) return W2N_WASI_EBADF;
     if (!f->writable) return W2N_WASI_EBADF;
+    const w2n_mem_t *m = w2n_wasi_mem(rt);
+    uint8_t *nwritten_dst = w2n_mem_ptr(rt, m, nwritten_p, 0, 4);
+    const uint8_t *iovs = w2n_wasi_check_iovs(rt, m, iovs_p, iovs_len);
     uint32_t total = 0;
     for (uint32_t i = 0; i < iovs_len; i++) {
-        uint32_t bp = w2n_load_u32(rt, &rt->mems[0], iovs_p + i * 8u, 0);
-        uint32_t bl = w2n_load_u32(rt, &rt->mems[0], iovs_p + i * 8u, 4);
-        const uint8_t *src = w2n_mem_ptr(rt, &rt->mems[0], bp, 0, bl);
+        uint32_t bp = w2n_wasi_get_u32(iovs + (size_t)i * 8u);
+        uint32_t bl = w2n_wasi_get_u32(iovs + (size_t)i * 8u + 4u);
         if (bl == 0) continue;
+        const uint8_t *src = m->data + bp;
         if (fd == 1u) {
             if (w->capture_stdout) w2n_buf_append(&w->stdout_buf, src, bl);
             total += bl;
@@ -784,7 +845,7 @@ static inline uint32_t w2n_wasi_fd_write(w2n_rt_t *rt, uint32_t fd, uint32_t iov
             if ((uint32_t)n < bl) break;
         }
     }
-    w2n_store_u32(rt, &rt->mems[0], nwritten_p, 0, total);
+    w2n_wasi_put_u32(nwritten_dst, total);
     return W2N_WASI_ESUCCESS;
 }
 
@@ -793,18 +854,21 @@ static inline uint32_t w2n_wasi_fd_pwrite(w2n_rt_t *rt, uint32_t fd, uint32_t io
     w2n_wasi_fd_t *f = w2n_wasi_get_fd(w, fd);
     if (!f || f->host_fd < 0) return W2N_WASI_EBADF;
     if (!f->writable) return W2N_WASI_EROFS;
+    const w2n_mem_t *m = w2n_wasi_mem(rt);
+    uint8_t *nwritten_dst = w2n_mem_ptr(rt, m, nwritten_p, 0, 4);
+    const uint8_t *iovs = w2n_wasi_check_iovs(rt, m, iovs_p, iovs_len);
     uint32_t total = 0;
     for (uint32_t i = 0; i < iovs_len; i++) {
-        uint32_t bp = w2n_load_u32(rt, &rt->mems[0], iovs_p + i * 8u, 0);
-        uint32_t bl = w2n_load_u32(rt, &rt->mems[0], iovs_p + i * 8u, 4);
-        const uint8_t *src = w2n_mem_ptr(rt, &rt->mems[0], bp, 0, bl);
+        uint32_t bp = w2n_wasi_get_u32(iovs + (size_t)i * 8u);
+        uint32_t bl = w2n_wasi_get_u32(iovs + (size_t)i * 8u + 4u);
         if (bl == 0) continue;
+        const uint8_t *src = m->data + bp;
         ssize_t n = pwrite(f->host_fd, src, bl, (off_t)(off + total));
         if (n < 0) return w2n_wasi_errno(errno);
         total += (uint32_t)n;
         if ((uint32_t)n < bl) break;
     }
-    w2n_store_u32(rt, &rt->mems[0], nwritten_p, 0, total);
+    w2n_wasi_put_u32(nwritten_dst, total);
     return W2N_WASI_ESUCCESS;
 }
 
@@ -815,9 +879,10 @@ static inline uint32_t w2n_wasi_fd_seek(w2n_rt_t *rt, uint32_t fd, uint64_t delt
     if (f->host_fd < 0) return W2N_WASI_ESPIPE;
     int w_posix = (whence == 0u) ? SEEK_SET : (whence == 1u) ? SEEK_CUR : (whence == 2u) ? SEEK_END : -1;
     if (w_posix < 0) return W2N_WASI_EINVAL;
+    uint8_t *out_dst = w2n_mem_ptr(rt, w2n_wasi_mem(rt), out_p, 0, 8);
     off_t r = lseek(f->host_fd, (off_t)(int64_t)delta, w_posix);
     if (r < 0) return w2n_wasi_errno(errno);
-    w2n_store_u64(rt, &rt->mems[0], out_p, 0, (uint64_t)r);
+    w2n_wasi_put_u64(out_dst, (uint64_t)r);
     return W2N_WASI_ESUCCESS;
 }
 
@@ -870,7 +935,9 @@ static inline uint32_t w2n_wasi_fd_readdir(w2n_rt_t *rt, uint32_t fd, uint32_t b
     w2n_wasi_t *w = (w2n_wasi_t *)rt->wasi;
     w2n_wasi_fd_t *f = w2n_wasi_get_fd(w, fd);
     if (!f || !f->is_dir || f->host_fd < 0) return W2N_WASI_EBADF;
-    uint8_t *dst = w2n_mem_ptr(rt, &rt->mems[0], buf_p, 0, buf_len);
+    const w2n_mem_t *m = w2n_wasi_mem(rt);
+    uint8_t *dst = w2n_mem_ptr(rt, m, buf_p, 0, buf_len);
+    uint8_t *used_dst = w2n_mem_ptr(rt, m, used_p, 0, 4);
     int dfd = dup(f->host_fd);
     if (dfd < 0) return w2n_wasi_errno(errno);
     DIR *dp = fdopendir(dfd);
@@ -913,7 +980,7 @@ static inline uint32_t w2n_wasi_fd_readdir(w2n_rt_t *rt, uint32_t fd, uint32_t b
         if (cp < nlen) break;
     }
     closedir(dp);
-    w2n_store_u32(rt, &rt->mems[0], used_p, 0, used);
+    w2n_wasi_put_u32(used_dst, used);
     return W2N_WASI_ESUCCESS;
 }
 
@@ -925,22 +992,29 @@ static inline uint32_t w2n_wasi_path_open(w2n_rt_t *rt, uint32_t dirfd, uint32_t
     w2n_wasi_t *w = (w2n_wasi_t *)rt->wasi;
     w2n_wasi_fd_t *base = w2n_wasi_get_fd(w, dirfd);
     if (!base || !base->is_dir) return W2N_WASI_EBADF;
-    const uint8_t *raw = w2n_mem_ptr(rt, &rt->mems[0], path_p, 0, path_len);
+
+    /* Validate all guest-memory pointers before performing any host-side
+     * filesystem or FD-table effects so a trap can never leak an open FD. */
+    const w2n_mem_t *m = w2n_wasi_mem(rt);
+    const uint8_t *raw = w2n_mem_ptr(rt, m, path_p, 0, path_len);
+    uint8_t *out_fd_dst = w2n_mem_ptr(rt, m, out_fd_p, 0, 4);
+
     int want_write = ((oflags & (W2N_O_CREAT | W2N_O_TRUNC)) != 0) ||
                      ((rights_base & W2N_RIGHT_WRITE) != 0);
     if (want_write && !base->writable) return W2N_WASI_EROFS;
+
+    int slot = w2n_wasi_alloc_fd(w);
+    if (slot < 0) return W2N_WASI_EMFILE;
 
     int pfd = -1, is_self = 0;
     char leaf[512];
     uint32_t rc = w2n_wasi_walk_parent(base, raw, path_len, &pfd, leaf, sizeof(leaf), &is_self);
     if (rc != W2N_WASI_ESUCCESS) return rc;
 
-    int slot = w2n_wasi_alloc_fd(w);
-    if (slot < 0) { close(pfd); return W2N_WASI_EMFILE; }
-
-    int nfd;
+    int nfd = -1;
     if (is_self) {
         nfd = pfd;
+        pfd = -1;
     } else {
         int fl = O_NOFOLLOW | O_CLOEXEC;
         if (oflags & W2N_O_DIRECTORY) {
@@ -963,11 +1037,16 @@ static inline uint32_t w2n_wasi_path_open(w2n_rt_t *rt, uint32_t dirfd, uint32_t
             e = errno;
         }
         close(pfd);
+        pfd = -1;
         if (nfd < 0) return w2n_wasi_errno(e);
     }
 
     struct stat st;
-    if (fstat(nfd, &st) != 0) { int e = errno; close(nfd); return w2n_wasi_errno(e); }
+    if (fstat(nfd, &st) != 0) {
+        int e = errno;
+        close(nfd);
+        return w2n_wasi_errno(e);
+    }
     w->fds[slot].in_use = 1;
     w->fds[slot].host_fd = nfd;
     w->fds[slot].is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
@@ -977,7 +1056,7 @@ static inline uint32_t w2n_wasi_path_open(w2n_rt_t *rt, uint32_t dirfd, uint32_t
     w->fds[slot].root_ino = base->root_ino;
     w->fds[slot].preopen_name = NULL;
     w->fds[slot].dirp = NULL;
-    w2n_store_u32(rt, &rt->mems[0], out_fd_p, 0, (uint32_t)slot);
+    w2n_wasi_put_u32(out_fd_dst, (uint32_t)slot);
     return W2N_WASI_ESUCCESS;
 }
 
@@ -987,8 +1066,9 @@ static inline uint32_t w2n_wasi_path_filestat_get(w2n_rt_t *rt, uint32_t dirfd, 
     w2n_wasi_t *w = (w2n_wasi_t *)rt->wasi;
     w2n_wasi_fd_t *base = w2n_wasi_get_fd(w, dirfd);
     if (!base || !base->is_dir) return W2N_WASI_EBADF;
-    const uint8_t *raw = w2n_mem_ptr(rt, &rt->mems[0], path_p, 0, path_len);
-    uint8_t *dst = w2n_mem_ptr(rt, &rt->mems[0], out_p, 0, 64);
+    const w2n_mem_t *m = w2n_wasi_mem(rt);
+    const uint8_t *raw = w2n_mem_ptr(rt, m, path_p, 0, path_len);
+    uint8_t *dst = w2n_mem_ptr(rt, m, out_p, 0, 64);
     int pfd = -1, is_self = 0;
     char leaf[512];
     uint32_t rc = w2n_wasi_walk_parent(base, raw, path_len, &pfd, leaf, sizeof(leaf), &is_self);
@@ -1007,7 +1087,7 @@ static inline uint32_t w2n_wasi_path_create_directory(w2n_rt_t *rt, uint32_t dir
     w2n_wasi_fd_t *base = w2n_wasi_get_fd(w, dirfd);
     if (!base || !base->is_dir) return W2N_WASI_EBADF;
     if (!base->writable) return W2N_WASI_EROFS;
-    const uint8_t *raw = w2n_mem_ptr(rt, &rt->mems[0], path_p, 0, path_len);
+    const uint8_t *raw = w2n_mem_ptr(rt, w2n_wasi_mem(rt), path_p, 0, path_len);
     int pfd = -1, is_self = 0; char leaf[512];
     uint32_t rc = w2n_wasi_walk_parent(base, raw, path_len, &pfd, leaf, sizeof(leaf), &is_self);
     if (rc != W2N_WASI_ESUCCESS) return rc;
@@ -1021,7 +1101,7 @@ static inline uint32_t w2n_wasi_path_unlink_file(w2n_rt_t *rt, uint32_t dirfd, u
     w2n_wasi_fd_t *base = w2n_wasi_get_fd(w, dirfd);
     if (!base || !base->is_dir) return W2N_WASI_EBADF;
     if (!base->writable) return W2N_WASI_EROFS;
-    const uint8_t *raw = w2n_mem_ptr(rt, &rt->mems[0], path_p, 0, path_len);
+    const uint8_t *raw = w2n_mem_ptr(rt, w2n_wasi_mem(rt), path_p, 0, path_len);
     int pfd = -1, is_self = 0; char leaf[512];
     uint32_t rc = w2n_wasi_walk_parent(base, raw, path_len, &pfd, leaf, sizeof(leaf), &is_self);
     if (rc != W2N_WASI_ESUCCESS) return rc;
@@ -1035,7 +1115,7 @@ static inline uint32_t w2n_wasi_path_remove_directory(w2n_rt_t *rt, uint32_t dir
     w2n_wasi_fd_t *base = w2n_wasi_get_fd(w, dirfd);
     if (!base || !base->is_dir) return W2N_WASI_EBADF;
     if (!base->writable) return W2N_WASI_EROFS;
-    const uint8_t *raw = w2n_mem_ptr(rt, &rt->mems[0], path_p, 0, path_len);
+    const uint8_t *raw = w2n_mem_ptr(rt, w2n_wasi_mem(rt), path_p, 0, path_len);
     int pfd = -1, is_self = 0; char leaf[512];
     uint32_t rc = w2n_wasi_walk_parent(base, raw, path_len, &pfd, leaf, sizeof(leaf), &is_self);
     if (rc != W2N_WASI_ESUCCESS) return rc;
@@ -1051,8 +1131,9 @@ static inline uint32_t w2n_wasi_path_rename(w2n_rt_t *rt, uint32_t fd1, uint32_t
     w2n_wasi_fd_t *b2 = w2n_wasi_get_fd(w, fd2);
     if (!b1 || !b1->is_dir || !b2 || !b2->is_dir) return W2N_WASI_EBADF;
     if (!b1->writable || !b2->writable) return W2N_WASI_EROFS;
-    const uint8_t *r1 = w2n_mem_ptr(rt, &rt->mems[0], p1, 0, l1);
-    const uint8_t *r2 = w2n_mem_ptr(rt, &rt->mems[0], p2, 0, l2);
+    const w2n_mem_t *m = w2n_wasi_mem(rt);
+    const uint8_t *r1 = w2n_mem_ptr(rt, m, p1, 0, l1);
+    const uint8_t *r2 = w2n_mem_ptr(rt, m, p2, 0, l2);
     int d1 = -1, s1 = 0, d2 = -1, s2 = 0; char leaf1[512], leaf2[512];
     uint32_t rc = w2n_wasi_walk_parent(b1, r1, l1, &d1, leaf1, sizeof(leaf1), &s1);
     if (rc != W2N_WASI_ESUCCESS) return rc;
@@ -1083,14 +1164,16 @@ static inline uint32_t w2n_wasi_path_symlink(w2n_rt_t *rt, uint32_t p1, uint32_t
 
 static inline uint32_t w2n_wasi_poll_oneoff(w2n_rt_t *rt, uint32_t in_p, uint32_t out_p, uint32_t nsubs, uint32_t nev_p) {
     if (nsubs == 0) return W2N_WASI_EINVAL;
-    const uint8_t *subs = w2n_mem_ptr(rt, &rt->mems[0], in_p, 0, (uint64_t)nsubs * 48ULL);
-    uint8_t *evs = w2n_mem_ptr(rt, &rt->mems[0], out_p, 0, (uint64_t)nsubs * 32ULL);
+    const w2n_mem_t *m = w2n_wasi_mem(rt);
+    const uint8_t *subs = w2n_mem_ptr(rt, m, in_p, 0, (uint64_t)nsubs * 48ULL);
+    uint8_t *evs = w2n_mem_ptr(rt, m, out_p, 0, (uint64_t)nsubs * 32ULL);
+    uint8_t *nev_dst = w2n_mem_ptr(rt, m, nev_p, 0, 4);
     memset(evs, 0, (size_t)nsubs * 32u);
     for (uint32_t i = 0; i < nsubs; i++) {
-        memcpy(evs + i * 32u, subs + i * 48u, 8); /* userdata */
-        evs[i * 32u + 10u] = subs[i * 48u + 8u];  /* type */
+        memcpy(evs + (size_t)i * 32u, subs + (size_t)i * 48u, 8); /* userdata */
+        evs[(size_t)i * 32u + 10u] = subs[(size_t)i * 48u + 8u];  /* type */
     }
-    w2n_store_u32(rt, &rt->mems[0], nev_p, 0, nsubs);
+    w2n_wasi_put_u32(nev_dst, nsubs);
     return W2N_WASI_ESUCCESS;
 }
 

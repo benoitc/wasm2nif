@@ -1,3 +1,6 @@
+%% Copyright (c) 2026 Benoit Chesneau.
+%% SPDX-License-Identifier: Apache-2.0
+
 -module(wasm2nif_wasi_rebar_SUITE).
 -moduledoc """
 Tests for `wasm2nif_wasi.h` (WASI Preview 1 functional + security confinement),
@@ -13,6 +16,7 @@ all() ->
     [wasi_args_env_stdio_clocks_random,
      wasi_fs_crud_and_readdir,
      wasi_security_confinement,
+     wasi_invalid_out_ptr_no_fd_leak,
      snapshot_restore_wasi_and_errors,
      rebar_plugin_sha256_cache].
 
@@ -226,6 +230,72 @@ wasi_security_confinement(Config) ->
     ?assertEqual({ok, [0]}, Mod:path_stat(I, 3, 0, 100, 6, 512)),
     ?assertEqual({ok, [0]}, Mod:readdir(I, 3, 1024, 512, 0, 232)),
 
+    ok = Mod:destroy(I).
+
+%%% ------------------------------ 3b. WASI invalid out-ptr FD leak guard ---
+
+wasi_invalid_out_ptr_no_fd_leak(Config) ->
+    OutDir = ?config(out_dir, Config),
+    WorkDir = filename:join(?config(priv_dir, Config), "wasi_fd_leak"),
+    ok = filelib:ensure_path(WorkDir),
+    OkFile = filename:join(WorkDir, "ok.txt"),
+    ok = file:write_file(OkFile, <<"hello">>),
+
+    Mod = compile_fs_helper(w2n_test_wasi_fd_leak, OutDir),
+    {ok, I} = Mod:new(#{dirs => [{<<"/rw">>, WorkDir, read_write}]}),
+
+    %% Repeatedly call path_open with invalid out_fd_p (memory is 1 page = 65536).
+    %% More than W2N_WASI_MAX_FDS (256) attempts must all trap without leaking
+    %% host descriptors or exhausting the instance FD table.
+    ok = Mod:write_memory(I, 100, <<"ok.txt">>),
+    lists:foreach(
+        fun(N) ->
+                BadOutPtr = case N rem 2 of
+                                0 -> 65536;
+                                1 -> 65534
+                            end,
+                ?assertMatch(
+                    {error, #{class := trap, kind := out_of_bounds_memory_access}},
+                    Mod:path_open(I, 3, 0, 100, 6, 0, 2, 0, 0, BadOutPtr))
+        end, lists:seq(1, 300)),
+
+    %% Instance FD table must not be exhausted, and first free slot (fd 4)
+    %% should still be available.
+    ?assertEqual({ok, [0]}, Mod:path_open(I, 3, 0, 100, 6, 0, 2, 0, 0, 200)),
+    {ok, <<Fd:32/little>>} = Mod:read_memory(I, 200, 4),
+    ?assertEqual(4, Fd),
+    ?assertEqual({ok, [0]}, Mod:close(I, Fd)),
+
+    %% Invalid out_fd_p with O_CREAT must trap BEFORE creating the file on disk.
+    NoCreatePath = <<"should_not_exist.txt">>,
+    ok = Mod:write_memory(I, 100, NoCreatePath),
+    ?assertMatch(
+        {error, #{class := trap, kind := out_of_bounds_memory_access}},
+        Mod:path_open(I, 3, 0, 100, byte_size(NoCreatePath), 1, 66, 0, 0, 65536)),
+    ?assertEqual(false, filelib:is_file(filename:join(WorkDir, "should_not_exist.txt"))),
+
+    %% fd_write / fd_seek / fd_readdir with invalid result pointers must trap
+    %% before mutating host file content or file offset.
+    ok = Mod:write_memory(I, 100, <<"ok.txt">>),
+    ?assertEqual({ok, [0]}, Mod:path_open(I, 3, 0, 100, 6, 0, 66, 0, 0, 200)),
+    {ok, <<RwFd:32/little>>} = Mod:read_memory(I, 200, 4),
+    ok = Mod:write_memory(I, 300, <<"LEAK">>),
+    ?assertMatch(
+        {error, #{class := trap, kind := out_of_bounds_memory_access}},
+        Mod:write1(I, RwFd, 300, 4, 65536)),
+    ?assertEqual({ok, <<"hello">>}, file:read_file(OkFile)),
+
+    ?assertMatch(
+        {error, #{class := trap, kind := out_of_bounds_memory_access}},
+        Mod:seek(I, RwFd, 3, 0, 65536)),
+    ?assertEqual({ok, [0]}, Mod:seek(I, RwFd, 0, 1, 216)),
+    ?assertEqual({ok, <<0:64/little>>}, Mod:read_memory(I, 216, 8)),
+
+    ?assertMatch(
+        {error, #{class := trap, kind := out_of_bounds_memory_access}},
+        Mod:readdir(I, 3, 1024, 512, 0, 65536)),
+
+    ?assertEqual({ok, [0]}, Mod:close(I, RwFd)),
     ok = Mod:destroy(I).
 
 try_open(Mod, I, DirFd, Path, OFlags, Rights) ->
