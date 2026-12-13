@@ -15,6 +15,35 @@ Dynamic or untrusted `.wasm` bytes uploaded at runtime remain in `erlang_wasm`.
 
 ---
 
+## Documentation
+
+- [Getting started](docs/getting-started.md): compile your first module, wire
+  the `rebar3` plugin, run WASI guests, use snapshots, and handle errors.
+- Examples:
+  - [Bundle a C or Rust library](docs/examples/c-or-rust-library.md): compile a
+    C or Rust codec to `.wasm`, pass binaries through linear memory, and stop
+    runaway calls.
+  - [Run SQLite in a NIF](docs/examples/sqlite.md): compile `wasm_sqlite.wasm`
+    with a capability-scoped POSIX storage host (`bench/hosts/wasm_storage_host.h`).
+  - [Run JavaScript and Python](docs/examples/javascript-and-python.md): run
+    QuickJS over WASI, use snapshots for microsecond reactor resets, and build
+    a sharded CPython NIF.
+- [Writing a pluggable C host](docs/host-bridges.md): connect custom host
+  imports, share native resources across instances with `host_on_load`,
+  `host_unload`, and `host_ctl/1`, and report `host_init_failed` errors.
+- [Reference](docs/reference.md): complete tables of compile options, generated
+  module functions, runtime options, value types, error maps, and C host
+  helpers.
+- [Security model](docs/security.md) and [SECURITY.md](SECURITY.md): threat
+  model, production limits checklist, and private vulnerability reporting.
+- [BENCHMARKS.md](BENCHMARKS.md): paired benchmark results across macOS ARM64
+  and Linux x86-64.
+
+Build local HTML docs with `rebar3 ex_doc` (or `make doc`), which outputs to
+`doc/index.html`.
+
+---
+
 ## Quick Start
 
 ### Programmatic API
@@ -144,9 +173,8 @@ WASM2NIF_SANITIZE=undefined UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
 
 See [BENCHMARKS.md](BENCHMARKS.md) for head-to-head paired benchmark results across macOS ARM64 (`mini01`) and Linux x86-64 (`lab01`) comparing `wasm2nif`, `erlang_wasm`, and `erlang-wasmtime`.
 
-## Security & Contributing
+## Contributing
 
-- [Security model](docs/security.md) and [SECURITY.md](SECURITY.md): threat model, production limits checklist, and private vulnerability reporting.
 - [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md): contributor rules, typography and style checks, local verification commands, and pull request guidelines.
 - [Changing the NIF runtime](docs/contributing/nif.md): C11 runtime layout, sanitizer runs (UBSan and Linux ASan), and the `+S 1:1` preemption gate.
 - [Measuring](docs/contributing/measuring.md): paired interleaved benchmarking protocol.

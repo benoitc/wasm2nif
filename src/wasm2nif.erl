@@ -58,6 +58,7 @@ Options:
 - `cc_timeout`: C compiler timeout in milliseconds or `infinity` (default `120000`)
 - `opt_level`: optimization flag (default `"-O2"`)
 - `cflags`: extra C compiler flags list (default `[]`)
+- `include_dirs`: extra `-I` include directories for C compilation (default `[]`)
 - `wasi`: `auto` (default) | `true` | `false`
 - `host_headers`: extra C header filenames/paths to `#include`
 - `host_imports`: `#{{ModBin, NameBin} => CFuncName}`

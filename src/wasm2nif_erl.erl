@@ -14,6 +14,7 @@ It exposes:
 - `get_global/2`, `exports/0`
 - `read_memory/3,4`, `write_memory/3,4`, `memory_size/1,2`
 - `snapshot/1`, `restore/2`
+- `read_output/1`, `host_call/2`, `host_ctl/1`
 """.
 
 -export([generate/3]).

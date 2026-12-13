@@ -10,6 +10,6 @@
     {modules, []},
     {licenses, ["Apache-2.0"]},
     {links, [{"GitHub", "https://github.com/benoitc/wasm2nif"}]},
-    {files, ["src", "priv/c_src", "rebar.config", "README.md",
+    {files, ["src", "priv/c_src", "docs", "rebar.config", "README.md",
              "CHANGELOG.md", "LICENSE", "SECURITY.md"]}
 ]}.
