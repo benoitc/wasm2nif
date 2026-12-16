@@ -15,7 +15,7 @@ preemption.
 | `priv/c_src/wasm2nif_rt.h` | core C11 runtime: linear memory (`w2n_mem_ptr`, `w2n_mem_grow`, bulk ops), tables, UB-free integer/float arithmetic, `setjmp`/`longjmp` trap frame, `enif_monitor_process` cancellation, sliced `fuel` and `timeout`, C call-depth and stack-pointer guard, atomic `IDLE`/`BUSY`/`DESTROYED` instance guard, sparse 4 KiB snapshot/restore |
 | `priv/c_src/wasm2nif_simd.h` | portable C11 WebAssembly SIMD128 (`v128`) lane, shuffle, swizzle, integer, and IEEE-754 float helpers |
 | `priv/c_src/wasm2nif_wasi.h` | optional capability-scoped WASI Preview 1 shim: preopened directories, component-by-component `openat(..., O_NOFOLLOW | O_CLOEXEC)` path walk with `(st_dev, st_ino)` root checks (normalizing FreeBSD `EMLINK` and NetBSD `EFTYPE` to `ELOOP`), NUL-byte rejection, read-only `EROFS` enforcement, stdio capture, clocks, CSPRNG, and capability-denied `sock_*` stubs |
-| `priv/c_src/wasm2nif_fiber.h` | optional portable cooperative stackful fibers: `aarch64` and `x86_64` callee-saved register swap plus POSIX `ucontext` fallback, demand-paged `mmap` stacks with `PROT_NONE` guard pages, per-fiber `jmp_buf`, and AddressSanitizer fiber-switch hooks |
+| `priv/c_src/wasm2nif_fiber.h` | optional portable cooperative stackful fibers: `aarch64` and `x86_64` callee-saved register swap plus POSIX `ucontext` fallback, demand-paged `mmap` stacks with `PROT_NONE` guard pages and single-slot per-instance idle stack caching, per-fiber `jmp_buf`, and AddressSanitizer fiber-switch hooks |
 | `src/wasm2nif_c.erl` | emits `<mod>.h`, `<mod>_sN.c` function shards, and `<mod>_nif.c` NIF entry points |
 
 ## How the C is built

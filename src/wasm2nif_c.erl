@@ -3080,7 +3080,7 @@ emit_fiber_nif_layer(#mi{imp_funcs = ImpFuncs, types = Types,
         "        res = w2n_make_trap_error(env, &inst->rt);\n"
         "    }\n"
         "    w2n_fiber_remove(ft, f);\n"
-        "    w2n_fiber_free_one(f);\n"
+        "    w2n_fiber_recycle_one(ft, f);\n"
         "    return res;\n"
         "}\n\n",
 
@@ -3148,7 +3148,7 @@ emit_fiber_nif_layer(#mi{imp_funcs = ImpFuncs, types = Types,
         "    } else {\n"
         "        if (!w2n_fiber_unpack_imp_results(env, f->yield_imp_idx, argv[3], f->io_vals)) {\n"
         "            w2n_fiber_remove(ft, f);\n"
-        "            w2n_fiber_free_one(f);\n"
+        "            w2n_fiber_recycle_one(ft, f);\n"
         "            w2n_release(&inst->rt);\n"
         "            return w2n_make_error_map(env, \"trap\", \"host_error\", \"invalid host import return value\");\n"
         "        }\n"
@@ -3176,7 +3176,7 @@ emit_fiber_nif_layer(#mi{imp_funcs = ImpFuncs, types = Types,
         "        res = w2n_make_error_map(env, \"invalid\", \"unknown_fiber\", \"unknown fiber\");\n"
         "    } else {\n"
         "        w2n_fiber_remove(ft, f);\n"
-        "        w2n_fiber_free_one(f);\n"
+        "        w2n_fiber_recycle_one(ft, f);\n"
         "        res = enif_make_atom(env, \"ok\");\n"
         "    }\n"
         "    w2n_release(&inst->rt);\n"

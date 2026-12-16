@@ -345,8 +345,10 @@ ok = task_nif:destroy(Inst).
 
 While a fiber is parked (`{suspended, Fid, Payload}`), the instance returns to
 `IDLE`, so the caller can read or write linear memory, inspect globals, or
-start and resume other fibers on the same instance. Call `drop_fiber(Inst, Fid)`
-to discard a parked fiber early; `destroy(Inst)` frees any remaining fibers.
+start and resume other fibers on the same instance. Each instance caches at
+most one idle guarded stack mapping across successive calls and unmaps excess
+stacks promptly; call `drop_fiber(Inst, Fid)` to discard a parked fiber early,
+and `destroy(Inst)` to release all remaining fibers and any cached stack.
 
 ## Rules for safe C host code
 
