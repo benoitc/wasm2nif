@@ -72,7 +72,7 @@ Every generated module exports the following functions:
 | `custom_sections/0` | `[{NameBin, DataBin}]` | Custom sections retained by `keep_custom_sections`. |
 | `start_fiber/3`, `start_fiber/4` | `{ok, [Val]}`, `{suspended, Fid, Payload}`, or `{error, Err}` | Start a cooperative fiber on an export (`fibers => true` or `erlang_imports`). |
 | `resume_fiber/3`, `resume_fiber/4` | `{ok, [Val]}`, `{suspended, Fid, Payload}`, or `{error, Err}` | Resume a suspended fiber with `{ok, [Val]}` or `{trap, Msg}` (`fibers => true` or `erlang_imports`). |
-| `drop_fiber/2` | `ok` or `{error, Err}` | Discard a parked fiber and free its stack (`fibers => true` or `erlang_imports`). |
+| `drop_fiber/2` | `ok` or `{error, Err}` | Discard a parked fiber, recycling its stack into the instance's single-slot idle stack cache or unmapping it if one is already cached (`fibers => true` or `erlang_imports`). |
 | `get_global/2` | `{ok, Val}` or `{error, Err}` | Read an exported global by binary name. |
 | `read_memory/3`, `read_memory/4` | `{ok, binary()}` or `{error, Err}` | Read `Len` bytes at `Offset` from memory `0` (3-arity) or `MemIdx` (4-arity). |
 | `write_memory/3`, `write_memory/4` | `ok` or `{error, Err}` | Write iodata at `Offset` into memory `0` (3-arity) or `MemIdx` (4-arity). |

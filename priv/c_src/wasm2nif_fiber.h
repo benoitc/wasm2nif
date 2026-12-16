@@ -13,6 +13,9 @@
  *
  * Safety invariants:
  *   - Demand-paged mmap stacks with a PROT_NONE bottom guard page.
+ *   - At most one idle guarded stack mapping is cached per instance for reuse
+ *     across successive calls; excess stacks and cached stacks are unmapped
+ *     promptly on completion, drop, or instance destruction.
  *   - C stack limit (rt->stack_limit) points above a redzone inside the fiber
  *     stack so overflow traps cleanly via longjmp without SIGSEGV handlers.
  *   - Each fiber owns its own jmp_buf (linked via rt->jmp_ptr while active).
@@ -47,6 +50,8 @@ extern void __sanitizer_start_switch_fiber(void **fake_stack_save,
 extern void __sanitizer_finish_switch_fiber(void *fake_stack_save,
                                             const void **bottom_old,
                                             size_t *size_old);
+extern void __asan_unpoison_memory_region(void const volatile *addr,
+                                          size_t size);
 #endif
 
 #define W2N_FIBER_DEFAULT_STACK  (1024u * 1024u)
@@ -353,11 +358,19 @@ typedef struct w2n_fiber_s {
 } w2n_fiber_t;
 
 typedef struct {
+    void *alloc;
+    size_t alloc_size;
+    void *bottom;
+    size_t size;
+} w2n_fiber_stack_t;
+
+typedef struct {
     w2n_fiber_t *head;
     uint64_t next_id;
     uint32_t live;
     uint32_t max_fibers;
     size_t stack_bytes;
+    w2n_fiber_stack_t cached_stack;
 } w2n_fiber_table_t;
 
 static inline size_t w2n_os_page_size(void) {
@@ -365,13 +378,39 @@ static inline size_t w2n_os_page_size(void) {
     return (ps > 0 && (ps & (ps - 1)) == 0) ? (size_t)ps : 4096u;
 }
 
+static inline void w2n_fiber_stack_unmap(void *alloc, size_t alloc_size) {
+    if (alloc) {
+        munmap(alloc, alloc_size);
+    }
+}
+
 static W2N_UNUSED void w2n_fiber_free_one(w2n_fiber_t *f) {
     if (!f) return;
-    if (f->stack_alloc) {
-        munmap(f->stack_alloc, f->stack_alloc_size);
-        f->stack_alloc = NULL;
-    }
+    w2n_fiber_stack_unmap(f->stack_alloc, f->stack_alloc_size);
+    f->stack_alloc = NULL;
+    f->stack_alloc_size = 0;
+    f->stack_bottom = NULL;
+    f->stack_size = 0;
     free(f);
+}
+
+static W2N_UNUSED void w2n_fiber_recycle_one(w2n_fiber_table_t *ft,
+                                             w2n_fiber_t *f) {
+    if (!f) return;
+    if (ft && f->stack_alloc && ft->cached_stack.alloc == NULL) {
+#if defined(W2N_FIBER_ASAN)
+        __asan_unpoison_memory_region(f->stack_bottom, f->stack_size);
+#endif
+        ft->cached_stack.alloc = f->stack_alloc;
+        ft->cached_stack.alloc_size = f->stack_alloc_size;
+        ft->cached_stack.bottom = f->stack_bottom;
+        ft->cached_stack.size = f->stack_size;
+        f->stack_alloc = NULL;
+        f->stack_alloc_size = 0;
+        f->stack_bottom = NULL;
+        f->stack_size = 0;
+    }
+    w2n_fiber_free_one(f);
 }
 
 static W2N_UNUSED void w2n_fiber_table_free(void *ptr) {
@@ -383,6 +422,13 @@ static W2N_UNUSED void w2n_fiber_table_free(void *ptr) {
         w2n_fiber_free_one(cur);
         cur = nxt;
     }
+    ft->head = NULL;
+    ft->live = 0;
+    w2n_fiber_stack_unmap(ft->cached_stack.alloc, ft->cached_stack.alloc_size);
+    ft->cached_stack.alloc = NULL;
+    ft->cached_stack.alloc_size = 0;
+    ft->cached_stack.bottom = NULL;
+    ft->cached_stack.size = 0;
     free(ft);
 }
 
@@ -480,39 +526,52 @@ static W2N_UNUSED w2n_fiber_t *w2n_fiber_alloc(
     w2n_fiber_table_t *ft = (w2n_fiber_table_t *)rt->fibers;
     if (!ft || ft->live >= ft->max_fibers) return NULL;
 
-    size_t ps = w2n_os_page_size();
-    size_t stack_sz = (ft->stack_bytes + ps - 1u) & ~(ps - 1u);
-    size_t total_sz = stack_sz + ps;
-    void *mem = mmap(NULL, total_sz, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mem == MAP_FAILED) return NULL;
-    if (mprotect(mem, ps, PROT_NONE) != 0) {
-        munmap(mem, total_sz);
-        return NULL;
+    w2n_fiber_t *f = (w2n_fiber_t *)calloc(1, sizeof(w2n_fiber_t));
+    if (!f) return NULL;
+
+    if (ft->cached_stack.alloc != NULL) {
+        f->stack_alloc = ft->cached_stack.alloc;
+        f->stack_alloc_size = ft->cached_stack.alloc_size;
+        f->stack_bottom = ft->cached_stack.bottom;
+        f->stack_size = ft->cached_stack.size;
+        ft->cached_stack.alloc = NULL;
+        ft->cached_stack.alloc_size = 0;
+        ft->cached_stack.bottom = NULL;
+        ft->cached_stack.size = 0;
+    } else {
+        size_t ps = w2n_os_page_size();
+        size_t stack_sz = (ft->stack_bytes + ps - 1u) & ~(ps - 1u);
+        size_t total_sz = stack_sz + ps;
+        void *mem = mmap(NULL, total_sz, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mem == MAP_FAILED) {
+            free(f);
+            return NULL;
+        }
+        if (mprotect(mem, ps, PROT_NONE) != 0) {
+            munmap(mem, total_sz);
+            free(f);
+            return NULL;
+        }
+        f->stack_alloc = mem;
+        f->stack_alloc_size = total_sz;
+        f->stack_bottom = (uint8_t *)mem + ps;
+        f->stack_size = stack_sz;
     }
 
-    w2n_fiber_t *f = (w2n_fiber_t *)calloc(1, sizeof(w2n_fiber_t));
-    if (!f) {
-        munmap(mem, total_sz);
-        return NULL;
-    }
     f->id = ft->next_id++;
     f->state = W2N_FIBER_PARKED;
     f->rt = rt;
     f->inst = inst;
     f->entry_fn = entry_fn;
     f->export_idx = export_idx;
-    f->stack_alloc = mem;
-    f->stack_alloc_size = total_sz;
-    f->stack_bottom = (uint8_t *)mem + ps;
-    f->stack_size = stack_sz;
     f->saved_depth_rem = rt->max_depth + 1u;
 
 #if defined(__aarch64__) || defined(__x86_64__)
-    w2n_ctx_init(&f->fiber_ctx, (uint8_t *)f->stack_bottom + stack_sz,
+    w2n_ctx_init(&f->fiber_ctx, (uint8_t *)f->stack_bottom + f->stack_size,
                  w2n_fiber_entry, f);
 #else
-    w2n_ctx_init(&f->fiber_ctx, f->stack_bottom, stack_sz,
+    w2n_ctx_init(&f->fiber_ctx, f->stack_bottom, f->stack_size,
                  w2n_fiber_entry, f);
 #endif
 

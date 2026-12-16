@@ -111,3 +111,41 @@ Compiled from the self-contained C11 + Erlang output with **zero `erlang_wasm` d
 | **QuickJS Reactor** `restore_into + handle` | **400.1 us/req** (snap 277 KiB) | 0.999 | 29.02 s (8 shards) |
 | **CPython 3.14** warm fixed-entry `call()` | **55.2 us (0.055 ms)** | 1.004 | 109.56 s (16 shards) |
 | **CPython 3.14** sparse `restore_into` / `restore + call` | **4.04 ms / 4.15 ms** (snap 7,934 KiB) | 0.996 / 1.000 | 109.56 s (16 shards) |
+
+---
+
+## 5. Guarded Fiber Stack Reuse (`0.3.0` vs Single-Slot Per-Instance Cache)
+
+Caches at most one idle guarded `mmap` fiber stack per instance (keeping
+scheduler selection, callback routing, compiler flags, and request/response ABI
+fixed). Full report, pre-declared gates, memory breakdown, and all 1,680 raw
+paired samples live in
+[bench/results/20261216-fiber-stack-reuse.md](bench/results/20261216-fiber-stack-reuse.md)
+and
+[bench/results/20261216-fiber-stack-reuse.csv](bench/results/20261216-fiber-stack-reuse.csv).
+
+### Paired Latency Summary (6 AB + 6 BA = 12 pairs, fresh VM per arm)
+
+| Platform & Workload | Baseline (`0.3.0`) | Patch | Paired Ratio (AB / BA / ALL) | Map / Unmap (1,024 calls + close) |
+| --- | ---: | ---: | --- | --- |
+| macOS ARM64 (`M4 Pro`, load 16.4-17.5) `empty` warmed | 10.75 us | **7.48 us** | 0.796 / 0.671 / **0.708** | 1,024/1,024 -> **1/1** |
+| macOS ARM64 `callback` (1 Erlang import) warmed | 18.56 us | **12.97 us** | 0.656 / 0.702 / **0.672** | 1,024/1,024 -> **1/1** |
+| macOS ARM64 `wasm_redb` 1,024 gets (`reads_1024`) | 16.33 us/op | **12.96 us/op** | 0.807 / 0.755 / **0.795** | 1,025/1,025 -> **0/0** (1 on open, 1 on close) |
+| macOS ARM64 `wasm_redb` cached gets (`warm_1024`) | 16.20 us/op | **13.50 us/op** | 0.810 / 0.867 / **0.831** | 1,025/1,025 -> **0/0** |
+| Linux ARM64 (`M4 Pro` VM, load 1.08-1.34) `empty` warmed | 8.08 us | **3.95 us** | 0.500 / 0.538 / **0.513** | 1,024/1,024 -> **1/1** |
+| Linux ARM64 `callback` (1 Erlang import) warmed | 13.10 us | **8.82 us** | 0.680 / 0.597 / **0.658** | 1,024/1,024 -> **1/1** |
+| Linux ARM64 `wasm_redb` cached gets (`warm_1024`) | 12.56 us/op | **9.83 us/op** | 0.816 / 0.738 / **0.783** | -- |
+
+- **`wasm_redb` gap recovered (macOS ARM64 vs compiled `erlang_wasm` 0.24):**
+  recovered **46%-56%** of the `reads_1024` gap (`16.27 -> 12.44-12.96 us/op`
+  vs `8.93-9.17 us/op` compiled Erlang) and **33%-41%** of the steady-state
+  `warm_1024` gap (`16.48 -> 13.12-13.50 us/op` vs `8.30-8.33 us/op`).
+- **Idle instance memory (default 1 MiB stack, 200 idle instances):**
+  `+1,040 KiB` reserved / `+16.0 KiB` resident per idle instance on macOS ARM64
+  (`+1,028 KiB` reserved / `+7.1 KiB` resident on Linux ARM64); `+0 B` before
+  first call; exact `0 B` delta and `0` active stack mappings after `destroy/1`
+  or `wasm_redb:close/1`.
+- **Verification:** `27/27` tests pass on macOS ARM64 (default + Clang 21 UBSan)
+  and Linux ARM64 (GCC 14 ASan + UBSan), `46,179` Wasm 2.0 + SIMD128 spec
+  assertions pass with 0 skips, and `112/112` `wasm_storage` `wasm_redb` +
+  `wasm_sqlite` native tests pass under `+SDcpu 1:1`.

@@ -144,7 +144,7 @@ invariants:
 | `max_call_depth` | `new/1`, `restore/2` | maximum nested WebAssembly function call depth (default `1024`) |
 | `max_stack_bytes` | `new/1`, `restore/2` | C stack byte budget checked on non-leaf prologues (default `262144`, 256 KiB) |
 | `max_fibers` | `new/1`, `restore/2` | maximum concurrently live cooperative fibers per instance (default `256`, when `fibers` is enabled) |
-| `fiber_stack_bytes` | `new/1`, `restore/2` | per-fiber demand-paged stack size with a `PROT_NONE` guard page and redzone trap check (default 1 MiB, clamped to 64 KiB..16 MiB) |
+| `fiber_stack_bytes` | `new/1`, `restore/2` | per-fiber demand-paged stack size with a `PROT_NONE` guard page and redzone trap check (default 1 MiB, clamped to 64 KiB..16 MiB); at most one idle mapping is cached per instance until `destroy/1` or GC |
 | `dirs` | `new/1`, `restore/2` | explicit host directories and `read` / `read_write` modes reachable from WASI Preview 1 |
 
 When `memory.grow` exceeds `max_memory_pages`, it returns `-1` as the
