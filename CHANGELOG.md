@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.1
+
+- **Single-slot guarded fiber stack reuse per instance.** Cached at most one
+  idle `mmap` fiber stack and its `PROT_NONE` bottom guard page per instance in
+  `priv/c_src/wasm2nif_fiber.h` and routed fiber completion, invalid callback
+  return, and explicit drop paths through `w2n_fiber_recycle_one/2` in
+  `src/wasm2nif_c.erl`. Every new call still initializes a fresh `w2n_fiber_t`,
+  execution context, and monotonic fiber ID; parked fibers retain ownership of
+  their stacks, `max_fibers` limits stay unchanged, excess mappings are
+  unmapped promptly, AddressSanitizer shadow memory is unpoisoned before reuse,
+  and instance destruction or GC releases all live and cached mappings.
+- **Regression tests and paired benchmarks.** Added OS `mmap`/`mprotect`/
+  `munmap` instrumentation and stack-pointer lifecycle checks plus a `+SDcpu
+  1:1` storage lock-contention test in `test/wasm2nif_fiber_SUITE.erl`, added
+  `bench/fiber_stack_bench.erl`, and recorded paired macOS ARM64 and Linux
+  ARM64 latency, count, and idle-memory measurements (including regenerated
+  `wasm_storage` `wasm_redb` runs) in [BENCHMARKS.md](BENCHMARKS.md) and
+  `bench/results/20261216-fiber-stack-reuse.{md,csv}`.
+
 ## 0.3.0
 
 - **Cross-platform cooperative stackful fibers and Erlang host callbacks.**

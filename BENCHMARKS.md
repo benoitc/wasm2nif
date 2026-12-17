@@ -120,9 +120,9 @@ Caches at most one idle guarded `mmap` fiber stack per instance (keeping
 scheduler selection, callback routing, compiler flags, and request/response ABI
 fixed). Full report, pre-declared gates, memory breakdown, and all 1,680 raw
 paired samples live in
-[bench/results/20261216-fiber-stack-reuse.md](bench/results/20261216-fiber-stack-reuse.md)
+[bench/results/20261216-fiber-stack-reuse.md](https://github.com/benoitc/wasm2nif/blob/main/bench/results/20261216-fiber-stack-reuse.md)
 and
-[bench/results/20261216-fiber-stack-reuse.csv](bench/results/20261216-fiber-stack-reuse.csv).
+[bench/results/20261216-fiber-stack-reuse.csv](https://github.com/benoitc/wasm2nif/blob/main/bench/results/20261216-fiber-stack-reuse.csv).
 
 ### Paired Latency Summary (6 AB + 6 BA = 12 pairs, fresh VM per arm)
 
